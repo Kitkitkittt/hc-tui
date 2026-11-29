@@ -62,11 +62,11 @@ fn agent_panel_space_headers_loads_without_unknown_key_diagnostics() {
 
 #[test]
 fn nest_worker_terminals_parses_true_false_and_absent() {
-    assert!(!crate::config::UiConfig::default().nest_worker_terminals);
+    assert!(crate::config::UiConfig::default().nest_worker_terminals);
     for (text, expected) in [
         ("[ui]\nnest_worker_terminals = true\n", true),
         ("[ui]\nnest_worker_terminals = false\n", false),
-        ("[ui]\n", false),
+        ("[ui]\n", true),
     ] {
         let loaded = load_text(text);
         assert_eq!(loaded.config.ui.nest_worker_terminals, expected, "{text}");

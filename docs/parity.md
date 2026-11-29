@@ -94,7 +94,7 @@ difference.
 | Repository-root fallback label | C3 `checkout.repo_root` and `repository.auto_label` replace launch-cwd inference; explicit herdr-app/space/tab membership retains precedence. A plain-directory observation is distinct from an unsupported absent repository object. Validated against the pinned `.8` fixtures. |
 | Workspace/agent tokens | No documented mapping for the source configurable token/context-usage values. Leave token collections empty. Unknown protocol extensions are retained without guessing their meaning. |
 | Agent state labels | No documented equivalent for the source server's state-label collection. Leave it empty; core parent addresses or record sources are not state labels. |
-| Worker relationship | Core `parent` is available and remains verbatim. The reference sidebar has no parent-note field; a worker uses an ordinary agent row with its own identity. Unknown parents do not hide it. The opt-in `ui.nest_worker_terminals` instead follows the Herdr app's agents and peek mods (nested rows, the worker's own name, `from <parent>`, keep into the parent's space): see Workers with no tab and the worker popup under Slice 5. |
+| Worker relationship | Core `parent` is available and remains verbatim. The reference sidebar has no parent-note field; a worker uses an ordinary agent row with its own identity. Unknown parents do not hide it. `ui.nest_worker_terminals` (on by default) instead follows the Herdr app's agents and peek mods (nested rows, the worker's own name, `from <parent>`, keep into the parent's space): see Workers with no tab and the worker popup under Slice 5. |
 | Endpoint state | Local connection/subscription state and remote `machine.list` states drive the reference endpoint enum. Offline snapshots remain listed. RPC-only loss retains streaming terminal reports and marks stale machine information; subscription loss makes the retained inventory stale. Use the source stale/dimming presentation. |
 | Size-owner identity | Active/observe role, size and focus facts are available, but the tested protocol does not name another size owner. Preserve role and authoritative sizes, and omit an invented owner name. Visible ownership notices and explicit take-control behavior still require validation. |
 | Hostname | Use optional `hello.core.hostname` only with `os_hostname`, and connected/fresh `MachineView.hostname` for remote endpoints. Both title and tab status use the fact; missing/unconfirmed/offline facts produce no hostname text. Never substitute configured `core.name` or a relay alias, or run discovery commands. Validated against the pinned `.8` fixtures. |
@@ -815,8 +815,7 @@ Everything else on the compared surfaces still diffs normally.
   app folds or persists its agent list is not verified.
 - **Workers with no tab.** An hc concept that follows the Herdr app's
   agents and peek mods (read as shipped with app 0.1.18; the app itself was
-  not driven for this page), opt-in under `[ui] nest_worker_terminals =
-  true` and off by default. A worker — a terminal started from another
+  not driven for this page), under `[ui] nest_worker_terminals`, on by default. A worker — a terminal started from another
   terminal — with no `herdr.space` placement of its own gets no tab and no
   pane. Its agent row is the only place it shows, so a worker that is no
   reporter still gets one. What follows the app:
@@ -857,16 +856,17 @@ Everything else on the compared surfaces still diffs normally.
   placement is hidden; the app's tree likewise lists live children only.
 
   Differences from the app:
-  - Opt-in, and nested only when the panel is sorted by space and no agent
-    view filters it.
+  - Nested only when the panel is sorted by space and no agent view filters
+    it; `nest_worker_terminals = false` keeps workers as tabs.
   - Keep always uses the parent's space. The app uses the space on screen
     when it is on the worker's machine, and the nearest ancestor's only
     otherwise; the two differ only when the popup is opened from another
     space's tab.
   - A kept worker leaves the tree. The app shows a kept child once, still
     under its parent.
-  - A worker whose parent is on another machine falls back to a tab, and
-    its keep is refused. The app still nests it.
+  - Keep is refused when the worker's own machine is not the focused machine
+    (#77's machine check), wherever its parent is. A worker whose parent is
+    on another machine still falls back to a tab here, where the app nests it.
   - An unnamed worker shows its address when the configured rows contain
     the `workspace` token, as the default rows do; the app tries its own
     template and program name first.
@@ -984,7 +984,7 @@ Everything else on the compared surfaces still diffs normally.
   once the popup has painted. A hidden worker never presents a
   finished-unseen `done`, so no row or dot changes when it is read; the
   acknowledgement matters if the worker later gets a tab.
-- **Popup row clicks.** Opt-in under `[ui] nest_worker_terminals = true`;
+- **Popup row clicks.** Under `[ui] nest_worker_terminals` (on by default);
   with it off, every popup swallows an outside press on an agent row or
   space header, as the reference does (a peek still closes on it). With
   it on, a left press outside any open popup that lands on an agent row

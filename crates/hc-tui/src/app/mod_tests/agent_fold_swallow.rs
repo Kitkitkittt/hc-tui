@@ -13,6 +13,7 @@ fn header_of_s(app: &App) -> ratatui::layout::Rect {
 #[tokio::test]
 async fn a_header_press_with_a_shown_float_is_swallowed() {
     let mut app = single();
+    app.shell.nest_worker_terminals = false;
     let key = crate::app::float::FloatKey {
         owner: app.focused_owner_key().unwrap(),
         command: "alt+f".into(),
@@ -28,6 +29,7 @@ async fn a_header_press_with_a_shown_float_is_swallowed() {
 #[tokio::test]
 async fn a_header_press_with_a_command_popup_is_swallowed() {
     let mut app = single();
+    app.shell.nest_worker_terminals = false;
     let mut pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
     pane.want(Some(pane::Spec {
         terminal: "t8".into(),
@@ -55,6 +57,7 @@ async fn a_header_press_with_a_command_popup_is_swallowed() {
 #[tokio::test]
 async fn a_header_press_with_a_peek_open_closes_it_and_folds_nothing() {
     let mut app = single();
+    app.shell.nest_worker_terminals = false;
     app.open_peek("t9".into());
     draw_to(&mut app, 120, 40);
     let rect = header_of_s(&app);

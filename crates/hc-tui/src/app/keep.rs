@@ -25,8 +25,18 @@ impl App {
         if self.worker_popup_agent(&terminal) {
             return self.keep_worker(terminal, created_ms);
         }
-        let creation = self.creation(None, false)?;
-        let promotion = None;
+        let workspace = self.projection.snapshot.focused_workspace_id.clone();
+        let mut creation = self.creation(None, false)?;
+        let promotion = creation
+            .promotion
+            .take()
+            .filter(|_| {
+                workspace
+                    .as_deref()
+                    .and_then(|workspace| raw_id(workspace, "space"))
+                    .is_none()
+            })
+            .map(Box::new);
         self.submit_keep(creation, (terminal, created_ms), promotion);
         Ok(())
     }

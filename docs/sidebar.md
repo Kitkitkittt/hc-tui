@@ -93,8 +93,9 @@ are already localized and must be matched verbatim; a bare parent is not
 automatically prefixed with the worker's machine. The reference sidebar has
 no separate parent-note field, so workers use its ordinary agent rows.
 
-With `[ui] nest_worker_terminals = true`, a worker with no placement of its
-own gets no tab and follows the Herdr app's agents list (`parity.md`):
+With `[ui] nest_worker_terminals` (on by default), a worker with no placement
+of its own gets no tab and follows the Herdr app's agents list (`parity.md`):
+Set it to `false` to keep workers as tabs as before.
 
 - Its row nests under its parent's in the grouped panel, with or without
   space headers, to any depth, with `├`, `└` and `│` connectors on the first

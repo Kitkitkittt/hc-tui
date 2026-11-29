@@ -79,6 +79,7 @@ impl App {
     pub(super) fn reconcile_published_view(&mut self) {
         self.fence_chrome_core();
         self.follow_shared_focus();
+        self.focus_visible_worker_parent();
         // The dead pane's context survives the reprojection for the
         // fallback below — a transient inventory view can precede the
         // layout write that names the real successor.
@@ -138,6 +139,58 @@ impl App {
         self.synthesize_alerts(Instant::now());
         self.share_seen();
         self.reap_exited();
+    }
+
+    /// Move focus off a live unplaced worker that nesting hides, climbing
+    /// a worker chain to its nearest visible ancestor. The projection, not
+    /// the bare parent link, decides visibility: a worker created before
+    /// its parent can still be a visible fallback tab.
+    pub(super) fn focus_visible_worker_parent(&mut self) {
+        if !self.shell.nest_worker_terminals {
+            return;
+        }
+        let Some(original) = self.focused.clone() else {
+            return;
+        };
+        let Some(initial) = self.view.inventory.get(&original) else {
+            return;
+        };
+        if initial.state == "finished"
+            || initial.labels.contains_key("herdr.space")
+            || initial.parent.is_none()
+        {
+            return;
+        }
+        let projection =
+            self.project_cache
+                .preview_with(&self.view, Some(&original), self.read_options());
+        let mut current = original.clone();
+        for _ in 0..16 {
+            let Some(terminal) = self.view.inventory.get(&current) else {
+                break;
+            };
+            if terminal.state == "finished" || terminal.labels.contains_key("herdr.space") {
+                break;
+            }
+            if projection
+                .snapshot
+                .panes
+                .iter()
+                .any(|pane| pane.pane_id == current)
+            {
+                break;
+            }
+            let Some(parent) = terminal.parent.as_deref() else {
+                break;
+            };
+            if !self.view.inventory.terminals().contains_key(parent) {
+                break;
+            }
+            current = parent.to_owned();
+        }
+        if current != original {
+            self.focused = Some(current);
+        }
     }
 
     /// `self.focused` fell out of the publish's projected panes — gone

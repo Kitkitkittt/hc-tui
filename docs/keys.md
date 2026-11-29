@@ -173,7 +173,7 @@ A locked keyboard sends its keys to the shown float, not to the pane behind it, 
 float. Plain `PageUp` and `PageDown` page the float's scrollback as described under
 [Scrolling a pane](#scrolling-a-pane).
 
-A worker popup (`nest_worker_terminals`: click a worker's agent row) takes the float's rules for typing: every key
+A worker popup (`nest_worker_terminals`, on by default: click a worker's agent row) takes the float's rules for typing: every key
 reaches the worker, `Ctrl+G` and the popup chords such as `Alt+F` included, and plain `PageUp` and `PageDown` page
 its scrollback. It differs from a float in three ways:
 

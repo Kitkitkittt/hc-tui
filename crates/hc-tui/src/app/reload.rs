@@ -85,6 +85,7 @@ impl App {
         self.shell_state.reveal_focused_tab = true;
         self.shell_state.reveal_focused_workspace = true;
         self.last_window_title = None;
+        self.focus_visible_worker_parent();
         self.refresh_projection();
         self.popup_resize();
         self.sync_pixel_mouse();

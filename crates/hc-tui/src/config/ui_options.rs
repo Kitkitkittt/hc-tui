@@ -127,7 +127,7 @@ impl Default for UiConfig {
             window_title: super::window_title::default_window_title(),
             agent_panel_sort: AgentPanelSortConfig::Priority,
             agent_panel_space_headers: false,
-            nest_worker_terminals: false,
+            nest_worker_terminals: true,
             status_indicators: StatusIndicatorStyle::Dots,
             popup_backdrop: PopupBackdrop::Dim,
             popup_shadow: true,

@@ -37,6 +37,8 @@ pub mod terminal_notify;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
+mod test_workers;
+#[cfg(test)]
 mod testcore;
 pub mod update_check;
 pub(crate) mod update_install;

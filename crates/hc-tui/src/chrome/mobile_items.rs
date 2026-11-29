@@ -98,9 +98,13 @@ pub(crate) fn mobile_items(
                 .or(agent.name.as_deref())
                 .or(agent.agent.as_deref())
                 .unwrap_or("agent");
-            let primary = workspace
-                .map(|workspace| workspace.label.as_str())
-                .unwrap_or(agent_label);
+            let primary = if agent.worker_popup {
+                agent.name.as_deref().unwrap_or(agent_label)
+            } else {
+                workspace
+                    .map(|workspace| workspace.label.as_str())
+                    .unwrap_or(agent_label)
+            };
             let mut detail = Vec::new();
             let workspace_tab_count = endpoint
                 .snapshot
@@ -126,7 +130,9 @@ pub(crate) fn mobile_items(
                         }
                     }),
             );
-            detail.push(agent_label.to_owned());
+            if !agent.worker_popup {
+                detail.push(agent_label.to_owned());
+            }
             if endpoint.stale() {
                 detail.push(mobile_endpoint_state(endpoint.status).to_owned());
             }
@@ -383,3 +389,7 @@ pub(crate) fn mobile_items(
     }
     items
 }
+
+#[cfg(test)]
+#[path = "mobile_items_tests.rs"]
+mod tests;
