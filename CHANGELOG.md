@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.23 — 2026-11-29
+
 ### Added
 
 - With `agent_panel_space_headers`, the grouped agents panel's space headers
