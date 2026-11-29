@@ -239,3 +239,145 @@ fn a_fold_on_one_machine_never_folds_the_same_space_id_on_another() {
     assert!(rows.contains(&"host-a/t4".to_owned()), "{rows:?}");
     assert!(!rows.contains(&"host-b/t5".to_owned()), "{rows:?}");
 }
+
+#[test]
+fn workers_nest_under_their_own_machines_parent_and_never_across_machines() {
+    let worker = |address: &str, parent: &str, created_ms: u64| {
+        let mut worker = agent(address, "idle");
+        worker.parent = Some(parent.into());
+        worker.created_ms = created_ms;
+        worker
+    };
+    let terms = vec![
+        spaced("t1", "idle", "S"),
+        worker("t2", "t1", 1),
+        spaced("host-a/t3", "idle", "S"),
+        worker("host-a/t4", "host-a/t3", 1),
+        // Its parent lives on another machine: flat, in a space of its own.
+        worker("host-a/t9", "t1", 2),
+    ];
+    let machines = vec![machine("host-a", "connected")];
+    let nest = crate::structure::ReadOptions { nest_workers: true };
+    let endpoints =
+        crate::project::project_with_options(&view(terms, machines), Some("t1"), nest).endpoints;
+    let mut shell = shell(AgentPanelSortConfig::Spaces, true);
+    shell.nest_worker_terminals = true;
+    let depths = |shell: &crate::chrome::ClientShellConfig| {
+        super::panel_entries(
+            &endpoints,
+            &ClientEndpointId::Local,
+            None,
+            shell,
+            no_folds(),
+        )
+        .into_iter()
+        .map(|entry| match entry {
+            super::PanelEntry::Space { label, gap, .. } => {
+                format!("{}[{label}]", if gap { "~" } else { "" })
+            }
+            super::PanelEntry::Agent(row) => {
+                format!("{} d{}", row.agent.pane_id, row.agent.depth())
+            }
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        depths(&shell),
+        [
+            "[S]",
+            "t1 d0",
+            "t2 d1",
+            "~[S]",
+            "host-a/t3 d0",
+            "host-a/t4 d1",
+            "~[proj]",
+            "host-a/t9 d0",
+        ]
+    );
+    shell.nest_worker_terminals = false;
+    assert!(
+        depths(&shell)
+            .iter()
+            .all(|row| row.starts_with('~') || row.starts_with('[') || row.ends_with("d0"))
+    );
+}
+
+#[test]
+fn the_multi_machine_panel_reads_a_workers_own_name_in_every_panel_mode() {
+    use crate::chrome::agent_tree_fixture::{NEST, config, lines, plan_terminals};
+    let endpoints = crate::project::project_with_options(
+        &view(plan_terminals(), vec![machine("host-a", "connected")]),
+        Some("t1"),
+        NEST,
+    )
+    .endpoints;
+    for (sort, headers, nested) in [
+        (AgentPanelSortConfig::Spaces, true, true),
+        (AgentPanelSortConfig::Spaces, false, true),
+        (AgentPanelSortConfig::Priority, true, false),
+    ] {
+        let shell = config(sort, headers);
+        let entries = super::panel_entries(
+            &endpoints,
+            &ClientEndpointId::Local,
+            None,
+            &shell,
+            no_folds(),
+        );
+        let rows = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                super::PanelEntry::Agent(row) => Some(&row.agent),
+                super::PanelEntry::Space { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        for (pane, name) in [("t2", "task-1"), ("t3", "task-1a"), ("t4", "task-2")] {
+            let row = rows.iter().find(|row| row.pane_id == pane).expect("row");
+            let first = lines(row, &shell, 40).remove(0);
+            assert!(first.ends_with(name), "{sort:?} {headers}: {first:?}");
+            assert_eq!(row.depth() > 0, nested, "{sort:?} {headers} {pane}");
+        }
+        let helper = rows.iter().find(|row| row.pane_id == "t5").expect("row");
+        let helper = lines(helper, &shell, 40);
+        assert_eq!(helper.len(), 1, "{helper:?}");
+        assert_eq!(helper[0].matches("helper").count(), 1, "{helper:?}");
+    }
+}
+
+#[test]
+fn the_multi_machine_panel_draws_the_same_connectors() {
+    use crate::chrome::agent_tree_fixture::{NEST, config, lines, plan_terminals};
+    let endpoints = crate::project::project_with_options(
+        &view(plan_terminals(), vec![machine("host-a", "connected")]),
+        Some("t1"),
+        NEST,
+    )
+    .endpoints;
+    let shell = config(AgentPanelSortConfig::Spaces, true);
+    let drawn = super::panel_entries(
+        &endpoints,
+        &ClientEndpointId::Local,
+        None,
+        &shell,
+        no_folds(),
+    )
+    .into_iter()
+    .filter_map(|entry| match entry {
+        super::PanelEntry::Agent(row) => {
+            Some((row.agent.pane_id.clone(), lines(&row.agent, &shell, 40)))
+        }
+        super::PanelEntry::Space { .. } => None,
+    })
+    .collect::<Vec<_>>();
+    let head = |pane: &str, n: usize| {
+        let (_, lines) = drawn.iter().find(|(id, _)| id == pane).expect("row");
+        lines[0].chars().take(n).collect::<String>()
+    };
+    assert_eq!(head("t2", 3), " ├ ");
+    assert_eq!(head("t3", 4), " │ └");
+    assert_eq!(head("t4", 3), " ├ ");
+    assert_eq!(head("t5", 3), " └ ");
+    let second = |pane: &str| drawn.iter().find(|(id, _)| id == pane).expect("row").1[1].clone();
+    assert_eq!(second("t2"), " │   codex");
+    assert_eq!(second("t3"), " │     codex");
+}

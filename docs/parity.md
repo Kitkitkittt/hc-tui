@@ -94,7 +94,7 @@ difference.
 | Repository-root fallback label | C3 `checkout.repo_root` and `repository.auto_label` replace launch-cwd inference; explicit herdr-app/space/tab membership retains precedence. A plain-directory observation is distinct from an unsupported absent repository object. Validated against the pinned `.8` fixtures. |
 | Workspace/agent tokens | No documented mapping for the source configurable token/context-usage values. Leave token collections empty. Unknown protocol extensions are retained without guessing their meaning. |
 | Agent state labels | No documented equivalent for the source server's state-label collection. Leave it empty; core parent addresses or record sources are not state labels. |
-| Worker relationship | Core `parent` is available and remains verbatim. The reference sidebar has no parent-note field; a worker uses an ordinary agent row with its own identity. Unknown parents do not hide it. |
+| Worker relationship | Core `parent` is available and remains verbatim. The reference sidebar has no parent-note field; a worker uses an ordinary agent row with its own identity. Unknown parents do not hide it. The opt-in `ui.nest_worker_terminals` instead follows the Herdr app's agents and peek mods (nested rows, the worker's own name, `from <parent>`, keep into the parent's space): see Workers with no tab and the worker popup under Slice 5. |
 | Endpoint state | Local connection/subscription state and remote `machine.list` states drive the reference endpoint enum. Offline snapshots remain listed. RPC-only loss retains streaming terminal reports and marks stale machine information; subscription loss makes the retained inventory stale. Use the source stale/dimming presentation. |
 | Size-owner identity | Active/observe role, size and focus facts are available, but the tested protocol does not name another size owner. Preserve role and authoritative sizes, and omit an invented owner name. Visible ownership notices and explicit take-control behavior still require validation. |
 | Hostname | Use optional `hello.core.hostname` only with `os_hostname`, and connected/fresh `MachineView.hostname` for remote endpoints. Both title and tab status use the fact; missing/unconfirmed/offline facts produce no hostname text. Never substitute configured `core.name` or a relay alias, or run discovery commands. Validated against the pinned `.8` fixtures. |
@@ -813,6 +813,69 @@ Everything else on the compared surfaces still diffs normally.
   never renumbers agents: the agent order still lists every one. The flat
   and priority panels have no headers and ignore folds. Whether the Herdr
   app folds or persists its agent list is not verified.
+- **Workers with no tab.** An hc concept that follows the Herdr app's
+  agents and peek mods (read as shipped with app 0.1.18; the app itself was
+  not driven for this page), opt-in under `[ui] nest_worker_terminals =
+  true` and off by default. A worker — a terminal started from another
+  terminal — with no `herdr.space` placement of its own gets no tab and no
+  pane. Its agent row is the only place it shows, so a worker that is no
+  reporter still gets one. What follows the app:
+  - **Nesting.** In the grouped panel, with space headers or without them, a
+    worker's row sits under its parent's, to any depth. A child with a
+    sibling below draws `├`, the last child `└`, and `│` carries a branch
+    past a deeper child, on the row's first line and on its later lines.
+  - **Own name.** A worker's row reads as the worker's own name wherever it
+    is shown, including the priority panel, where rows stay flat. The name
+    takes the `workspace` slot of the configured rows, as the default rows
+    have, else the `pane` and terminal-title slots, else `agent`. In the
+    `workspace` slot the row's `tab` is empty, since it would be the
+    parent's. A name shown in one slot is not repeated in the `agent` slot.
+  - **Status.** For a worker with no pane, `done` reads as idle and `error`
+    as blocked, so a helper finishing does not mark its parent's tab as
+    finished-unseen. The parent's tab and space dots take the most urgent
+    status of the parent and its workers. In the priority panel, and in
+    previous/next agent, a row ranks by the most urgent status among itself
+    and its workers, at any depth. Whether the app's own tab and space dots
+    count a child with no pane is not verified.
+  - **Popup.** Clicking the row (or reaching it with previous/next agent or
+    the mobile switcher) opens the worker in an interactive popup over the
+    current tab, without changing focus. Its title bar shows the status
+    (the same word the row shows), the name, `from <parent's name>`, or the
+    parent's address when it has no name, `↗ keep` and `×`; prefix then
+    `Esc` or `Enter` close or keep it from the keyboard.
+  - **Keep.** `↗ keep`, and Peek's keep of such a worker, adds a tab in the
+    parent's space, promoting a folder space that has no id of its own so
+    the space keeps its readable label and holds both tabs. A space that
+    already has an id is joined as it is: only the worker is labelled.
+    Refused for a worker on another machine than the focused terminal.
+    A worker that is no longer a worker when
+    `↗ keep` is pressed (its parent left, or another client kept it) is
+    refused with a notice.
+
+  A worker whose parent is gone, closed or a popup falls back to its folder
+  space as a tab, as without the setting. A finished worker with no
+  placement is hidden; the app's tree likewise lists live children only.
+
+  Differences from the app:
+  - Opt-in, and nested only when the panel is sorted by space and no agent
+    view filters it.
+  - Keep always uses the parent's space. The app uses the space on screen
+    when it is on the worker's machine, and the nearest ancestor's only
+    otherwise; the two differ only when the popup is opened from another
+    space's tab.
+  - A kept worker leaves the tree. The app shows a kept child once, still
+    under its parent.
+  - A worker whose parent is on another machine falls back to a tab, and
+    its keep is refused. The app still nests it.
+  - An unnamed worker shows its address when the configured rows contain
+    the `workspace` token, as the default rows do; the app tries its own
+    template and program name first.
+  - A worker whose parent has no agent row shows flat in its space; the app
+    builds trees only under listed agents. One parent's workers do not fold.
+  - The popup says `blocked` where the app's peek says `needs you`, and
+    shows the mapped status: a raw `done` reads `idle` here, where the
+    app's peek shows `finished`, and a raw `error` reads `blocked`, where
+    it shows `error`.
 - **Persistent float default for a shell popup.** Deliberate: an hc-tui
   `[[keys.command]]` with `type = "popup"` whose command is a bare
   interactive shell is the tab's persistent float unless the entry says
@@ -826,7 +889,11 @@ Everything else on the compared surfaces still diffs normally.
   `previous_agent`/`next_agent` bindings and Ctrl+G, and a locked
   keyboard sends its keys to the popup. Plain page keys page the popup's
   own scrollback under the pane rule. The reference routes Ctrl+G and the
-  lock before the popup and never pages a popup's scrollback.
+  lock before the popup and never pages a popup's scrollback. A worker
+  popup (`nest_worker_terminals`) takes the lock and paging rules too, but
+  keeps the four navigation bindings and runs its own prefix chord, and its
+  popup-command chords reach the worker. Under the lock only the chord's
+  exit remains, so the popup can always be closed: prefix then Esc.
 - **Parity harness known differences.** The harness excuses exactly three
   things, each by position and content and recorded per checkpoint under
   `known_differences` with the reason: the running version badge (one
@@ -904,6 +971,27 @@ Everything else on the compared surfaces still diffs normally.
   `terminal.keep` exactly like `terminal.keep` semantics describe; close
   detaches without writes. Keep is refused with a notice when the peeked
   terminal is on another machine than the focused one.
+- **Worker popup.** With `nest_worker_terminals`, a worker's row opens it
+  in the same 80%×80% frame, but as an `Active` attach: keys type into
+  the worker and it takes the host cursor, and its size claim resizes the
+  worker to the popup. Closing — `×`, a click outside, prefix then `Esc`,
+  a tab change, the worker finishing or leaving — only detaches: nothing
+  is killed or written, and the worker falls back to the core's 200×120
+  headless size. One popup shows at a time; opening it parks a persistent
+  float and closes a command popup. While it is open the worker counts
+  as viewed: `herdr.seen` is written as soon as it is open, under the
+  usual conditions for a visible pane, and the completion is acknowledged
+  once the popup has painted. A hidden worker never presents a
+  finished-unseen `done`, so no row or dot changes when it is read; the
+  acknowledgement matters if the worker later gets a tab.
+- **Popup row clicks.** Opt-in under `[ui] nest_worker_terminals = true`;
+  with it off, every popup swallows an outside press on an agent row or
+  space header, as the reference does (a peek still closes on it). With
+  it on, a left press outside any open popup that lands on an agent row
+  or an agent space header dismisses the popup (a float parks, a command
+  popup closes, a worker popup or peek detaches) and acts on that row or
+  header (a header folds or unfolds its space) in the same press. Other
+  outside presses keep their behavior.
 - **Command-pane unwind.** The reference registers `pane`/`popup`
   command terminals as `overlay_panes` and removes the split, restores
   the previous focus and clears zoom when the command exits. hc-tui

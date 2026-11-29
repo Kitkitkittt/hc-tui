@@ -11,7 +11,7 @@ fn opaque_id() -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn raw_id(id: &str, kind: &str) -> Option<String> {
+pub(super) fn raw_id(id: &str, kind: &str) -> Option<String> {
     let tail = id.strip_prefix(kind)?.strip_prefix(':')?;
     let (length, raw) = tail.split_once(':')?;
     (raw.len() == length.parse::<usize>().ok()?).then(|| raw.to_owned())
@@ -88,8 +88,32 @@ impl App {
         )
     }
 
+    /// The structure options every projection and structure read of this
+    /// app uses.
+    pub(super) fn read_options(&self) -> crate::structure::ReadOptions {
+        crate::structure::ReadOptions {
+            nest_workers: self.shell.nest_worker_terminals,
+        }
+    }
+
     pub(super) fn creation(
         &self,
+        vertical: Option<bool>,
+        zoomed: bool,
+    ) -> Result<Creation, String> {
+        self.creation_in(None, vertical, zoomed)
+    }
+
+    /// `creation`, in the space and tab of `target` (workspace and tab ids of
+    /// the projection) instead of the focused ones. The machine stays the
+    /// focused terminal's, which the keep path has checked is the target's:
+    /// a folder space has the same id on every machine with that path, so
+    /// the machine is never read back from a workspace id. For a new tab
+    /// only: its edit is built from the target, never from the focused tab's
+    /// layout.
+    pub(super) fn creation_in(
+        &self,
+        target: Option<(&str, &str)>,
         vertical: Option<bool>,
         zoomed: bool,
     ) -> Result<Creation, String> {
@@ -99,13 +123,22 @@ impl App {
             .and_then(|id| self.view.inventory.get(id))
             .ok_or("No focused terminal")?;
         let machine = terminal.address.split_once('/').map(|(m, _)| m);
-        let terms = self
+        let mut terms = self
             .view
             .inventory
             .terminals()
             .values()
             .filter(|t| t.address.split_once('/').map(|(m, _)| m) == machine)
             .collect::<Vec<_>>();
+        let opts = self.read_options();
+        if opts.nest_workers {
+            // A worker's place depends on which parents exist, so the re-read
+            // must list exactly the terminals the projection listed.
+            let closed = crate::project::layout_document(&self.view)
+                .unwrap_or_default()
+                .closed;
+            terms.retain(|term| crate::project::projected(term, &closed));
+        }
         let app = self
             .view
             .documents
@@ -115,13 +148,23 @@ impl App {
             })
             .map(|d| d.value.clone())
             .unwrap_or_default();
-        let spaces = crate::structure::read(&terms, &app, machine);
+        let spaces = crate::structure::read_with(&terms, &app, machine, opts);
         let snapshot = &self.projection.snapshot;
+        let wanted = match target {
+            Some((workspace, _)) => Some(workspace),
+            None => snapshot.focused_workspace_id.as_deref(),
+        };
         let space = spaces
             .iter()
-            .find(|s| Some(&s.id) == snapshot.focused_workspace_id.as_ref())
+            .find(|s| Some(s.id.as_str()) == wanted)
             .ok_or("Workspace changed")?;
-        let current_tab = snapshot.focused_tab_id.as_ref().ok_or("No focused tab")?;
+        let current_tab = match target {
+            Some((_, tab)) => tab,
+            None => snapshot.focused_tab_id.as_deref().ok_or("No focused tab")?,
+        };
+        if target.is_some() && !space.tabs.iter().any(|tab| tab.id == current_tab) {
+            return Err("Tab changed".into());
+        }
         let raw_space = raw_id(&space.id, "space")
             .map(Ok)
             .unwrap_or_else(opaque_id)?;
@@ -178,7 +221,10 @@ impl App {
                 zoomed,
             },
         );
-        let mut edit = self.layout_edit(change).ok_or("No active layout")?;
+        let mut edit = match target {
+            Some(_) => self.new_tab_edit(change),
+            None => self.layout_edit(change).ok_or("No active layout")?,
+        };
         if !promote || vertical.is_none() {
             edit.space = crate::project::layout_key(machine, &own_space);
             edit.tab = crate::project::layout_key(machine, &own_tab);
