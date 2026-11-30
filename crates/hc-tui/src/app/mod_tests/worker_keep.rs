@@ -3,7 +3,9 @@
 //! whichever dialog it is kept from.
 use super::agent_fixtures::spaced;
 use super::image_paste::{core_id, operations, settle};
-use super::keep_folder::{inventory_of, is_minted, methods, serve};
+use super::keep_folder::{
+    inventory_of, is_minted, methods, reformed_folder_app, seed_stored_folder_adoption, serve,
+};
 use super::worker_popup::{child, press, row_app};
 use super::*;
 use crate::sidebar::fixture::{agent, machine};
@@ -81,6 +83,25 @@ async fn keep_from_a_folder_space_agrees_or_writes_one_readable_adoption() {
     assert_eq!(label(&calls, "t3")["herdr.space"], adoption["space"]);
     assert_eq!(label(&calls, "t5")["herdr.space"], adoption["space"]);
     assert_ne!(label(&calls, "t3")["herdr.tab"], label(&calls, "t5")["herdr.tab"]);
+}
+
+/// Hidden-worker keep shares the creation promotion path: the re-formed
+/// folder's parent must not join the still-live previous generation's tab.
+#[rustfmt::skip]
+#[tokio::test]
+async fn keep_in_a_reformed_folder_space_avoids_the_live_previous_generations_tab() {
+    let mut app = reformed_folder_app(vec![child("t5", "t3", 1)]);
+    let stored = seed_stored_folder_adoption(&mut app);
+    let (calls, _) = keep_through_popup(&mut app, stored).await;
+    let parent = label(&calls, "t3");
+    assert_eq!(parent["herdr.space"], "agreed");
+    assert_ne!(parent["herdr.tab"], "stored-tab");
+    assert!(is_minted(&parent["herdr.tab"]));
+    let worker = label(&calls, "t5");
+    assert_eq!(worker["herdr.space"], "agreed");
+    assert_ne!(worker["herdr.tab"], "stored-tab");
+    assert!(is_minted(&worker["herdr.tab"]));
+    assert_ne!(worker["herdr.tab"], parent["herdr.tab"]);
 }
 
 #[rustfmt::skip]

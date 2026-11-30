@@ -10,7 +10,7 @@ mod rpc_actions;
 use crate::structure::Document;
 pub use edit::{Change, Edit, tab_key};
 use hc_proto::{terminal::RunParams, watch::OpenRpc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 #[derive(Clone)]
@@ -32,6 +32,49 @@ pub struct Promotion {
     pub key: String,
     pub proposal: crate::structure::Adoption,
     pub members: Vec<Member>,
+    /// Proposed tab-layout keys whose stored raw mapping belonged to a live
+    /// terminal outside this batch at construction time. Agreement overwrites
+    /// only while the stored mapping is still that exact raw value; every
+    /// other concurrent or stored mapping keeps winning.
+    pub stale_tabs: BTreeMap<String, String>,
+}
+
+impl Promotion {
+    /// The proposed tab keys and stored raw values that were stale under the
+    /// stored adoption at construction time: each raw tab is carried by a
+    /// live terminal of the same machine outside `members`. Finished
+    /// terminals, other machines and members of the current batch never make
+    /// a key stale.
+    pub(crate) fn stale_tabs(
+        document: &Document,
+        inventory: &hc_proto::inventory::Inventory,
+        machine: Option<&str>,
+        key: &str,
+        proposal: &crate::structure::Adoption,
+        members: &[Member],
+    ) -> BTreeMap<String, String> {
+        let Some(stored) = document.adoptions.get(key) else {
+            return BTreeMap::new();
+        };
+        let members = members
+            .iter()
+            .map(|member| member.terminal.as_str())
+            .collect::<BTreeSet<_>>();
+        proposal
+            .tabs
+            .keys()
+            .filter_map(|key| {
+                let raw = stored.tabs.get(key)?;
+                let stale = inventory.terminals().values().any(|terminal| {
+                    terminal.state == "live"
+                        && terminal.address.split_once('/').map(|(machine, _)| machine) == machine
+                        && !members.contains(terminal.address.as_str())
+                        && terminal.labels.get("herdr.tab") == Some(raw)
+                });
+                stale.then(|| (key.clone(), raw.clone()))
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone)]

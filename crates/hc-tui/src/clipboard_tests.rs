@@ -172,11 +172,12 @@ fn wsl_powershell_is_tried_first() {
 #[test]
 fn missing_tool_is_unavailable_not_no_image() {
     let dir = StubDir::new();
-    let env = ClipboardEnv {
+    let mut env = ClipboardEnv {
         wayland: true,
         display: true,
         ..dir.env()
     };
+    env.path = Some(dir.0.path().into());
     assert!(matches!(
         linux::read(&env, Duration::from_secs(1)),
         ClipboardRead::Unavailable(_)

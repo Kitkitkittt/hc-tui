@@ -3,14 +3,15 @@
 //! only that machine's space.
 use super::endpoint_nav::{app_multi, pending_attach};
 use super::image_paste::{core_id, operations, settle};
-use super::worker_popup::child;
+use super::worker_popup::{child, row_app};
 use super::*;
 use crate::sidebar::fixture::{agent, machine};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[rustfmt::skip]
-const METHODS: &[&str] = &["terminal.get", "terminal.label", "doc.get", "doc.set", "terminal.keep",];
+const METHODS: &[&str] = &["terminal.get", "terminal.label", "doc.get", "doc.set", "terminal.keep", "terminal.run",];
 pub(super) type Calls = Vec<(String, Value)>;
 
 /// A fake core that serves a keep. Returns every call and the final document
@@ -41,6 +42,12 @@ pub(super) fn serve(mut rx: mpsc::Receiver<crate::testcore::FakeCore>, terminals
                     version += 1;
                     json!({"version": version})
                 }
+                "terminal.run" => {
+                    let mut term = crate::testcore::minimal_terminal();
+                    term["address"] = json!("t9");
+                    term["labels"] = params["labels"].clone();
+                    term
+                }
                 _ => json!({}), };
             core.reply(&request["id"], result).await;
             calls.push((method, params));
@@ -60,6 +67,58 @@ pub(super) fn methods(calls: &Calls) -> Vec<&str> {
 #[rustfmt::skip]
 pub(super) fn is_minted(id: &Value) -> bool {
     id.as_str().is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Put `value` in the view as the connected core's owned layout document,
+/// the same fact an already running client has before it constructs an action.
+#[rustfmt::skip]
+pub(super) fn seed_layout(app: &mut App, value: Value) {
+    app.view.documents_mut().insert(
+        hc_proto::watch::DocKey { machine: None, name: "hc-tui".into() },
+        Arc::new(hc_proto::watch::Document { value, version: 1, ..Default::default() }),
+    );
+    app.refresh_projection();
+}
+
+#[rustfmt::skip]
+fn adoption_value(workspace_id: &str, tab_id: &str, space: &str, tab: &str) -> Value {
+    json!({"schema":1,"adoptions":{crate::project::layout_key(None,workspace_id):crate::structure::Adoption{
+        space:space.into(),name:"proj".into(),
+        tabs:BTreeMap::from([(crate::project::layout_key(None,tab_id),tab.into())]),
+        ..Default::default()}}})
+}
+
+/// The adoption the first generation of the default fixture folder wrote:
+/// the deterministic cwd keys now point at `agreed`/`stored-tab`.
+#[rustfmt::skip]
+pub(super) fn stored_folder_adoption() -> Value {
+    let cwd = "/home/user/proj";
+    let workspace_id = format!("cwd:{}:{cwd}", cwd.len());
+    let tab_id = format!("{workspace_id}/tab:!default");
+    adoption_value(&workspace_id, &tab_id, "agreed", "stored-tab")
+}
+
+/// A live old-generation parent (`t1`, already labelled) plus the new
+/// unlabelled parent (`t3`) in the same folder. `extra` can add its worker.
+#[rustfmt::skip]
+pub(super) fn reformed_folder_app(extra: Vec<hc_proto::terminal::Terminal>) -> App {
+    let mut old = agent("t1", "working");
+    old.labels.insert("herdr.space".into(), "agreed".into());
+    old.labels.insert("herdr.tab".into(), "stored-tab".into());
+    let parent = agent("t3", "working");
+    let mut terms = vec![old, parent];
+    terms.extend(extra);
+    let mut app = row_app(terms, vec![]);
+    app.focused = Some("t3".into());
+    app.refresh_projection();
+    app
+}
+
+#[rustfmt::skip]
+pub(super) fn seed_stored_folder_adoption(app: &mut App) -> Value {
+    let stored = stored_folder_adoption();
+    seed_layout(app, stored.clone());
+    stored
 }
 
 #[rustfmt::skip]
@@ -132,6 +191,34 @@ async fn peek_keep_saves_the_new_tab_under_its_minted_ids_and_leaves_the_focused
     assert_eq!(doc["active"][&space_key], json!(tab_key));
     assert_eq!(doc["order"][&space_key].as_array().unwrap().last(), Some(&json!(own_tab)));
     assert!(doc["order"].as_object().unwrap().keys().all(|k| *k == space_key));
+}
+
+/// The stored tab of a still-live previous generation is stale: a split of
+/// the re-formed folder space mints a fresh tab in the same stored space.
+#[rustfmt::skip]
+#[tokio::test]
+async fn a_split_in_a_reformed_folder_space_avoids_the_live_previous_generations_tab() {
+    let mut app = reformed_folder_app(vec![]);
+    let stored = seed_stored_folder_adoption(&mut app);
+    let rx = operations(&mut app);
+    core_id(&mut app, "core-fake-1");
+    let server = serve(rx, inventory_of(&app), stored);
+    let creation = app.creation(Some(true), false).expect("a split is possible");
+    assert!(creation.promotion.is_some(), "the folder space is promoted");
+    app.submit_action(crate::operations::Action::Create(Box::new(creation)));
+    settle(&mut app).await;
+    let (calls, doc) = server.await.unwrap();
+
+    let run = &calls.iter().find(|(method, _)| method == "terminal.run").expect("a terminal.run").1;
+    let parent = label_at(&calls, "t3").1;
+    assert_eq!(parent["herdr.space"], "agreed");
+    assert_ne!(parent["herdr.tab"], "stored-tab");
+    assert!(is_minted(&parent["herdr.tab"]));
+    assert_eq!(run["labels"]["herdr.space"], "agreed");
+    assert_eq!(run["labels"]["herdr.tab"], parent["herdr.tab"]);
+    let adoption = doc["adoptions"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(adoption["space"], "agreed");
+    assert!(adoption["tabs"].as_object().unwrap().values().any(|tab| tab == &parent["herdr.tab"]));
 }
 
 #[rustfmt::skip]

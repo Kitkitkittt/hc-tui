@@ -6,6 +6,13 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- A folder space that forms again in the same folder no longer joins the tab of an
+  earlier, still-running generation. When the stored adoption points at a tab that
+  a live terminal outside the new batch still carries, the new agent gets a fresh tab
+  in the same space. A mapping another client wrote in the meantime still wins (#87).
+
 ## 0.1.23 — 2026-11-29
 
 ### Added

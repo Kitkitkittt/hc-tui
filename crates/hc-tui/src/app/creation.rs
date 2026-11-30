@@ -131,13 +131,11 @@ impl App {
             .filter(|t| t.address.split_once('/').map(|(m, _)| m) == machine)
             .collect::<Vec<_>>();
         let opts = self.read_options();
+        let own_document = crate::project::layout_document(&self.view).unwrap_or_default();
         if opts.nest_workers {
             // A worker's place depends on which parents exist, so the re-read
             // must list exactly the terminals the projection listed.
-            let closed = crate::project::layout_document(&self.view)
-                .unwrap_or_default()
-                .closed;
-            terms.retain(|term| crate::project::projected(term, &closed));
+            terms.retain(|term| crate::project::projected(term, &own_document.closed));
         }
         let app = self
             .view
@@ -260,17 +258,30 @@ impl App {
             order: space.tabs.iter().map(|t| t.id.clone()).collect(),
             space_adoption: None,
             report_created: false,
-            promotion: promote.then(|| Promotion {
-                key: crate::project::layout_key(machine, &space.id),
-                proposal: crate::structure::Adoption {
+            promotion: promote.then(|| {
+                let key = crate::project::layout_key(machine, &space.id);
+                let proposal = crate::structure::Adoption {
                     machine: machine.map(str::to_owned),
                     space: raw_space,
                     tabs: labels_by_tab,
                     name: space.name.clone(),
                     custom_label: space.custom_name,
                     ..Default::default()
-                },
-                members,
+                };
+                let stale_tabs = Promotion::stale_tabs(
+                    &own_document,
+                    &self.view.inventory,
+                    machine,
+                    &key,
+                    &proposal,
+                    &members,
+                );
+                Promotion {
+                    key,
+                    proposal,
+                    members,
+                    stale_tabs,
+                }
             }),
         })
     }
