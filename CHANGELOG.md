@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.24 — 2026-11-30
+
 ### Fixed
 
 - A folder space that forms again in the same folder no longer joins the tab of an
