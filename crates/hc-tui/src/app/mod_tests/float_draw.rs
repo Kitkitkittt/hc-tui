@@ -212,9 +212,10 @@ async fn backdrop_dims_the_pane_surface_around_the_float_only() {
     let backend = draw_float(&mut app, 100, 30);
     let buf = backend.buffer();
     let (x0, y0) = find_cell(&backend, "╭").expect("rounded corner");
+    let (x1, _) = find_cell(&backend, "╮").expect("top-right corner");
 
-    // A pane-surface cell left of the float's outer gutter is attenuated.
-    let covered = &buf[(x0 - 2, y0)];
+    // A pane-surface cell past the float's gutter and shadow is attenuated.
+    let covered = &buf[(x1 + 3, y0)];
     assert_eq!(
         covered.bg, dim_bg,
         "backdrop missed elevation dim at the float's edge"

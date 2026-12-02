@@ -332,8 +332,13 @@ impl App {
     /// the focused wire wins a tie since its stream is the one input
     /// sees. While neither has one, a retained observer screen beats an
     /// attach with nothing to show, so a switch or resize never
-    /// flashes an empty pane.
+    /// flashes an empty pane. A shown floating terminal is included by
+    /// its own id so popup scrolling/selection can use the same VT
+    /// machinery; popup ids never collide with layout panes.
     pub(super) fn displayed_pane(&self, id: &str) -> Option<&pane::Pane> {
+        if let Some(popup) = self.popup.as_ref().filter(|popup| popup.terminal == id) {
+            return Some(&popup.pane);
+        }
         let observer = self.observers.get(id);
         let active = (self.pane.target() == Some(id)).then_some(&self.pane);
         active
@@ -346,6 +351,13 @@ impl App {
     }
 
     pub(super) fn displayed_pane_mut(&mut self, id: &str) -> Option<&mut pane::Pane> {
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.terminal == id)
+        {
+            return self.popup.as_mut().map(|popup| &mut popup.pane);
+        }
         if self
             .displayed_pane(id)
             .is_some_and(|p| std::ptr::eq(p, &self.pane))

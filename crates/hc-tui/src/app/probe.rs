@@ -40,6 +40,10 @@ pub struct Probe {
     pub projections: AtomicU64,
     /// VT cells copied into pane surfaces across all draws.
     pub cells_painted: AtomicU64,
+    /// Visible-popup frame rebuilds and their cells for the legacy
+    /// visible-cell selection path. Persistent floats must not use it.
+    pub popup_frame_builds: AtomicU64,
+    pub popup_frame_cells: AtomicU64,
     /// Select-loop wakes by kind, indexed like `WAKE_NAMES`.
     pub wake_kinds: [AtomicU64; WAKE_KINDS],
     /// Dirty requests taken while a turn of each wake kind ran.

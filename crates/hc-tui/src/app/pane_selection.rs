@@ -136,9 +136,25 @@ impl App {
         )
     }
 
+    fn selection_hit(&self, pane_id: &str) -> Option<PaneHit> {
+        self.hit_map
+            .panes
+            .iter()
+            .find(|hit| hit.pane_id == pane_id)
+            .cloned()
+            .or_else(|| {
+                self.hit_map
+                    .popup
+                    .as_ref()
+                    .filter(|hit| hit.pane_id == pane_id)
+                    .cloned()
+            })
+    }
+
     /// The pane whose in-progress selection owns the pointer — by hit
     /// identity, not pointer position, so drags outside the inner rect
-    /// keep extending.
+    /// keep extending. A persistent float's hit is included: it uses
+    /// this same selection machinery while remaining modal.
     pub(super) fn active_selection_pane(&self) -> Option<PaneHit> {
         let pane_id = if let Some(gesture) = self.word_selection.as_ref() {
             if gesture.released {
@@ -152,11 +168,7 @@ impl App {
                 .filter(|selection| selection.is_in_progress())?
                 .pane_id
         };
-        self.hit_map
-            .panes
-            .iter()
-            .find(|hit| hit.pane_id == *pane_id)
-            .cloned()
+        self.selection_hit(pane_id)
     }
 
     fn update_selection_cursor_with_metrics(
@@ -330,13 +342,7 @@ impl App {
             self.stop_selection_autoscroll();
             return repaint;
         }
-        let Some(hit) = self
-            .hit_map
-            .panes
-            .iter()
-            .find(|hit| hit.pane_id == autoscroll.pane_id)
-            .cloned()
-        else {
+        let Some(hit) = self.selection_hit(&autoscroll.pane_id) else {
             self.stop_selection_autoscroll();
             return repaint;
         };

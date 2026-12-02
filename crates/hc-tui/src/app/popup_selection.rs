@@ -44,10 +44,20 @@ fn cell_span(cells: &[String], frame_width: u16, width: u16, row: u16, column: u
 /// The popup's visible frame flattened like the reference's
 /// `FrameData.cells`: row-major `width × height` symbols, empty for
 /// blanks and wide-cell tails.
-fn popup_frame_cells(popup: &mut super::popup::PopupState) -> Option<(u16, u16, Vec<String>)> {
+fn popup_frame_cells(
+    popup: &mut super::popup::PopupState,
+    probe: &super::probe::Probe,
+) -> Option<(u16, u16, Vec<String>)> {
     let vt = popup.pane.vt()?;
     let (width, height) = vt.size().ok()?;
     let frame = vt.frame(0).ok()?;
+    probe
+        .popup_frame_builds
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    probe.popup_frame_cells.fetch_add(
+        u64::from(width) * u64::from(height),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut cells = vec![String::new(); usize::from(width) * usize::from(height)];
     for row in &frame.rows {
         if row.y < 0 || row.y >= i32::from(height) {
@@ -161,10 +171,87 @@ fn selection_text(
 }
 
 impl App {
-    /// The reference's `clear_popup_selection`.
+    /// The reference's `clear_popup_selection`. For a persistent float the
+    /// selection lives in the shared pane-selection fields, so retire those
+    /// too when they belong to the open float.
     pub(super) fn clear_popup_selection(&mut self) {
-        if self.popup_selection.take().is_some() {
+        let mut dirty = self.popup_selection.take().is_some();
+        let terminal = self.popup.as_ref().map(|popup| popup.terminal.as_str());
+        if terminal.is_some_and(|terminal| {
+            self.selection
+                .as_ref()
+                .is_some_and(|selection| selection.pane_id == terminal)
+        }) {
+            self.selection = None;
+            dirty = true;
+        }
+        if terminal.is_some_and(|terminal| {
+            self.word_selection
+                .as_ref()
+                .is_some_and(|gesture| gesture.pane_id == terminal)
+        }) {
+            self.word_selection = None;
+            dirty = true;
+        }
+        if dirty {
+            self.stop_selection_autoscroll();
+            self.selection_highlight_clear_deadline = None;
             self.sched.mark_dirty(std::time::Instant::now());
+        }
+    }
+
+    /// Persistent floats deliberately use the pane selection machinery:
+    /// absolute screen rows, scroll metrics, word selection, edge
+    /// autoscroll and VT-native extraction. One-shot popups keep the
+    /// reference's visible-cell path below.
+    fn handle_float_mouse_selection(&mut self, hit: &PaneHit, mouse: &MouseInput) -> bool {
+        if !self.shell.mouse_capture {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if !popup_mouse_reporting(self, hit)
+                    && contains(hit.inner_rect, (mouse.col, mouse.row)) =>
+            {
+                self.clear_popup_selection();
+                let previous = self.clear_selection_for_press();
+                self.press_pane_selection(hit, mouse, previous);
+                self.sched.mark_dirty(std::time::Instant::now());
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let owns = self
+                    .active_selection_pane()
+                    .is_some_and(|active| active.pane_id == hit.pane_id);
+                if owns {
+                    self.update_selection_drag(hit, mouse.col, mouse.row);
+                    self.sched.mark_dirty(std::time::Instant::now());
+                }
+                owns
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let word = self
+                    .word_selection
+                    .as_ref()
+                    .is_some_and(|gesture| gesture.pane_id == hit.pane_id);
+                let selection = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.pane_id == hit.pane_id);
+                if word {
+                    self.finish_word_selection();
+                } else if selection {
+                    self.finish_selection();
+                }
+                if word || selection {
+                    self.sched.mark_dirty(std::time::Instant::now());
+                }
+                word || selection
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.scroll_in_progress_selection(*mouse)
+            }
+            _ => false,
         }
     }
 
@@ -176,6 +263,13 @@ impl App {
         hit: &PaneHit,
         mouse: &MouseInput,
     ) -> bool {
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.persistent && popup.terminal == hit.pane_id)
+        {
+            return self.handle_float_mouse_selection(hit, mouse);
+        }
         if !self.shell.mouse_capture {
             self.clear_popup_selection();
             return false;
@@ -257,7 +351,10 @@ impl App {
         else {
             return false;
         };
-        let Some((frame_width, height, cells)) = self.popup.as_mut().and_then(popup_frame_cells)
+        let Some((frame_width, height, cells)) = self
+            .popup
+            .as_mut()
+            .and_then(|popup| popup_frame_cells(popup, &self.probe))
         else {
             return false;
         };
@@ -296,7 +393,7 @@ impl App {
             .popup
             .as_mut()
             .filter(|popup| popup.terminal == selection.pane_id)
-            .and_then(popup_frame_cells)
+            .and_then(|popup| popup_frame_cells(popup, &self.probe))
         else {
             return;
         };

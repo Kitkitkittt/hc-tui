@@ -59,7 +59,7 @@ pub(super) fn expected_geometry(
     width: Option<PopupSize>,
     height: Option<PopupSize>,
 ) -> PopupResolvedGeometry {
-    resolve_popup_geometry(width, height, app.frame_area()).expect("popup fits frame")
+    resolve_popup_geometry(width, height, app.float_area()).expect("popup fits window")
 }
 
 #[tokio::test]
@@ -315,4 +315,41 @@ async fn hidden_float_lease_follows_host_resize_at_configured_size() {
         (geom_large.terminal_cols, geom_large.terminal_rows),
         "hidden lease must resize to 80% of the new frame, not default half"
     );
+}
+
+#[tokio::test]
+async fn an_80_percent_float_covers_80_percent_of_the_whole_window() {
+    let mut app = two_spaces();
+    app.area = (120, 40);
+    app.live = live_with_popup(Some("80%"), Some("80%"));
+
+    press_alt_f(&mut app);
+    assert!(app.popup_pending.is_some());
+    app.on_popup_spawned("t9".into(), 9);
+
+    let frame = drawn_frame_rect(&mut app);
+    assert_eq!(
+        frame.width, 96,
+        "80% means the whole 120-column window, not the pane surface"
+    );
+    assert!(
+        frame.x < app.sidebar_width,
+        "the centered float may cover the sidebar: {frame:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_float_cell_counts_still_size_the_frame_exactly() {
+    let mut app = two_spaces();
+    app.area = (120, 40);
+    let mut custom = command_labeled("alt+f", "exec \"${SHELL:-sh}\"");
+    custom.width = Some(PopupSize::Cells(60));
+    custom.height = Some(PopupSize::Cells(12));
+
+    app.run_custom_command(&custom);
+    assert!(app.popup_pending.is_some());
+    app.on_popup_spawned("t9".into(), 9);
+
+    let frame = drawn_frame_rect(&mut app);
+    assert_eq!((frame.width, frame.height), (60, 12));
 }

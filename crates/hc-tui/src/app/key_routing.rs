@@ -160,10 +160,25 @@ impl App {
                     popup_combo.modifiers,
                     KeyModifiers::CONTROL | KeyModifiers::SUPER
                 )
-                && self.copy_popup_selection()
             {
-                self.clear_popup_selection();
-                return None;
+                let float_selection = self
+                    .popup
+                    .as_ref()
+                    .filter(|popup| popup.persistent)
+                    .is_some_and(|popup| {
+                        self.selection
+                            .as_ref()
+                            .is_some_and(|selection| selection.pane_id == popup.terminal)
+                    });
+                if float_selection {
+                    self.request_selection_copy();
+                    self.clear_popup_selection();
+                    return None;
+                }
+                if self.copy_popup_selection() {
+                    self.clear_popup_selection();
+                    return None;
+                }
             }
             self.clear_popup_selection();
             self.worker_popup_key(key, &press, &popup_combo, width)?;

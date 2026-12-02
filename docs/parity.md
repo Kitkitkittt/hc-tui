@@ -948,11 +948,15 @@ Everything else on the compared surfaces still diffs normally.
 - **Popup terminal input.** Keyboard input is modal like the reference:
   every key — Escape included — forwards to the popup program
   (`popup_input_target`), and the popup closes when its terminal exits
-  or is removed, not on a key. The reference forwards pointer events
-  inside the popup terminal; hc-tui keeps the popup modal but does not
-  forward them — inside clicks are ignored and outside clicks are
-  swallowed rather than closing the popup, matching the reference's
-  `pane_blocked_by_popup` swallow.
+  or is removed, not on a key. Pointer events inside the popup terminal
+  forward to a mouse-reporting program; outside clicks are swallowed
+  rather than closing the popup, matching the reference's
+  `pane_blocked_by_popup` swallow. One-shot popups keep the reference's
+  visible-cell selection. Persistent floats deliberately diverge further:
+  a non-reporting wheel scrolls the float's scrollback under the pane
+  rule, and drag selection uses absolute scrollback rows with edge
+  auto-scroll and VT-native copy instead of the reference's visible-cell
+  popup selection. This is a client-side float feature, not core behavior.
 - **Persistent floats.** Where a `type = "popup"` command is a bare
   interactive shell (the documented `exec "${SHELL:-sh}"` example), or
   `persistent = true` is set, hc-tui deliberately diverges from the
@@ -960,7 +964,10 @@ Everything else on the compared surfaces still diffs normally.
   and shows it, and a tab switch parks it — program alive — instead of
   closing it. It dies with its program or its owning tab/workspace. The
   reference kills any popup on a tab switch; hc-tui keeps that behavior
-  only for popup commands that are not interactive shells.
+  only for popup commands that are not interactive shells. Persistent
+  float percentage geometry is another deliberate client divergence:
+  percentages are shares of the whole host window (so a centered float
+  may cover side chrome), while explicit cell counts remain exact.
 - **`type = "pane"` zoom.** The reference splits the focused pane
   horizontally and marks the new pane `zoomed` (a full-tab overlay).
   hc-tui performs the same through `Change::Split { vertical: false,
