@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.25 — 2026-12-02
+
 ### Fixed
 
 - The floating terminal is wider: a percentage size is now a share of the whole window, so `80%` covers
