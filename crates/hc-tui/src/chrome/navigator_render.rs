@@ -123,23 +123,24 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         }
     );
     // Unknown coverage is named, never shown as an empty attempt list; a
-    // known manager lists how many unresolved attempts and placed receipts,
-    // and says when the placed history itself could not be read.
+    // known manager lists how many unresolved attempts, placed receipts and
+    // proven retirements, and says when a history itself could not be read.
     let attempts = n.recovery.as_deref().map_or(0, <[_]>::len);
     let recovery_unknown = n.session_manager && n.recovery.is_none();
-    let recovery_summary = format!(
-        "{attempts} attempt{} · {}",
-        if attempts == 1 { "" } else { "s" },
-        if n.session_manager && n.receipts_unknown {
-            "receipts unavailable".to_owned()
-        } else {
-            format!(
-                "{} receipt{}",
-                n.receipts.len(),
-                if n.receipts.len() == 1 { "" } else { "s" }
-            )
+    let plural =
+        |count: usize, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    let history = if n.receipts_unknown {
+        "receipts unavailable".to_owned()
+    } else if n.retired_unknown {
+        "retirements unavailable".to_owned()
+    } else {
+        let placed = plural(n.receipts.len(), "receipt");
+        match n.retired.len() {
+            0 => placed,
+            retired => format!("{placed} · {}", plural(retired, "retired")),
         }
-    );
+    };
+    let recovery_summary = format!("{} · {history}", plural(attempts, "attempt"));
     let count = if recovery_unknown {
         "Attempts unavailable"
     } else if n.session_manager {

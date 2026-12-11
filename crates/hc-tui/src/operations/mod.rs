@@ -122,6 +122,11 @@ pub enum Action {
     },
     /// Place an exact stored attempt without launching or changing labels.
     PlaceSession(Box<session::Recoverable>),
+    /// Place a stored split with the exact anchor disclosed by recovery review.
+    PlaceProvenSession {
+        identity: Box<session::Recoverable>,
+        proof: Box<session::PlacementProof>,
+    },
     Close {
         terminals: Vec<(String, u64)>,
         memberships: BTreeMap<String, (String, String)>,
@@ -297,9 +302,9 @@ fn session_identity(action: &Action) -> Option<session::Recoverable> {
         } => placement
             .as_deref()
             .map(|placement| session_ledger::record_for(request, placement.clone())),
-        Action::ReconcileSession { identity } | Action::PlaceSession(identity) => {
-            Some((**identity).clone())
-        }
+        Action::ReconcileSession { identity }
+        | Action::PlaceSession(identity)
+        | Action::PlaceProvenSession { identity, .. } => Some((**identity).clone()),
         _ => None,
     }
 }

@@ -43,10 +43,11 @@ pub use super::session_fence::{
     ManagedPlacement, ManagedRefused, ManagedSession, managed_at, managed_local,
 };
 pub use super::session_ledger::{
-    LEDGER, NewTab, Placement, PlacementReceipt, Recoverable, SplitPlacement, WORKFLOW_LABEL,
-    receipt, recent_receipts, recoverable, unresolved,
+    Finished, LEDGER, NewTab, Placement, PlacementReceipt, Recoverable, SplitPlacement,
+    WORKFLOW_LABEL, receipt, recent_receipts, recent_retirements, recoverable, unresolved,
 };
 pub(crate) use super::session_ledger::{Stage, ledger, unresolved_on};
+pub use super::session_place::{PlacementProof, SplitAnchor};
 
 /// Why an exact resume cannot be offered under the current protocol.
 pub const RESUME_BLOCKED: &str = "exact resume unsupported: attach has no expected-incarnation fence, so a \
@@ -57,6 +58,11 @@ pub const RESUME_BLOCKED: &str = "exact resume unsupported: attach has no expect
 /// release blocker in `docs/progress.md`.
 pub const UNMANAGED_BLOCKED: &str = "legacy creation unsupported: a new tab or split without a reviewed \
      session has no claimable request id, so nothing was sent";
+
+/// Why a stored split reviewed before the anchor was persisted cannot be
+/// recovered: its address alone cannot fence the incarnation behind it.
+pub const LEGACY_SPLIT_BLOCKED: &str = "legacy split placement unsupported: the stored plan has only \
+     the target address, and no reviewed incarnation that would prove the live terminal behind it";
 
 /// Why a remote start is refused under the current protocol.
 pub const REMOTE_BLOCKED: &str = "remote start unsupported: terminal.run targets a machine by mutable alias \
@@ -119,6 +125,10 @@ pub struct SessionRequest {
     pub application: Application,
     pub cwd: String,
     pub creation: Creation,
+    /// The exact identity of an existing split target, sampled from the live
+    /// watch before review and carried into the persisted plan. It is never
+    /// read again after the launch.
+    pub split_anchor: Option<SplitAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,12 +310,12 @@ pub fn resume_refusal(identity: &Recoverable) -> &'static str {
     RESUME_BLOCKED
 }
 
-/// Place a created, stored attempt at its reviewed placement. It launches
-/// nothing and adopts nothing: the exact stored placement and the live
-/// record under the stored address and incarnation are re-verified in the
-/// placement CAS before any structural edit. A lost acknowledgement is
-/// reconciled from the receipt, never resent.
-pub fn place_stored(view: &View, identity: &Recoverable) -> Result<Action, ReviewDenied> {
+/// Read the stored placement and, for a split, observe the exact live anchor
+/// on the current watch. This is disclosure only; it sends no RPC.
+pub fn review_stored_placement(
+    view: &View,
+    identity: &Recoverable,
+) -> Result<Option<SplitAnchor>, ReviewDenied> {
     let core = view
         .core
         .as_ref()
@@ -349,7 +359,110 @@ pub fn place_stored(view: &View, identity: &Recoverable) -> Result<Action, Revie
             "The stored placement is no longer canonical",
         ));
     }
-    Ok(Action::PlaceSession(Box::new(identity.clone())))
+    let Some(split) = placement.split.as_ref() else {
+        return Ok(None);
+    };
+    if split.target.contains('/') {
+        return Err(ReviewDenied::fix(
+            "The stored split target is not a local address",
+        ));
+    }
+    // The reviewed identity was frozen with the plan. A record written before
+    // it existed has only an address, which proves nothing about the live
+    // terminal behind that address, so it is refused rather than completed
+    // from the current watch.
+    let Some(reviewed) = split.anchor.as_ref() else {
+        return Err(ReviewDenied::Blocked(LEGACY_SPLIT_BLOCKED.into()));
+    };
+    if reviewed.address != split.target {
+        return Err(ReviewDenied::fix(
+            "The stored split anchor names another target; review again",
+        ));
+    }
+    // The split is offered only when the durable tab root still holds the
+    // reviewed target leaf: a rootless tab is never rebuilt from inventory.
+    super::guarded_layout::recovered_split_root(
+        &document,
+        &placement.tab,
+        &placement.space,
+        &split.target,
+    )
+    .map_err(ReviewDenied::fix)?;
+    // Disclosure is the persisted identity, and only when the live record is
+    // still exactly that incarnation.
+    let live = live_split_anchor(view, &split.target).map_err(|()| {
+        ReviewDenied::fix("The stored split anchor is not live in the current view")
+    })?;
+    if &live != reviewed {
+        return Err(ReviewDenied::fix(
+            "The stored split anchor was replaced since review; the placement is refused",
+        ));
+    }
+    Ok(Some(reviewed.clone()))
+}
+
+/// The exact anchor a *launch review* freezes from the live watch.
+fn watched_split_anchor(view: &View, target: &str) -> Result<SplitAnchor, ReviewDenied> {
+    live_split_anchor(view, target)
+        .map_err(|()| ReviewDenied::fix("The exact split anchor is not live in the current view"))
+}
+
+/// What the live watch reports for `target`: the exact address, `created_ms`
+/// and pid of a live local terminal. The caller decides what an absent one
+/// means; the anchor is never assembled from anything but those values.
+fn live_split_anchor(view: &View, target: &str) -> Result<SplitAnchor, ()> {
+    if view.inventory.is_stale() || target.contains('/') {
+        return Err(());
+    }
+    view.inventory
+        .get(target)
+        .filter(|terminal| terminal.address == target && terminal.state == "live")
+        .and_then(|terminal| {
+            let pid = terminal.pid?;
+            (terminal.created_ms != 0 && pid != 0).then(|| SplitAnchor {
+                address: terminal.address.clone(),
+                created_ms: terminal.created_ms,
+                pid,
+            })
+        })
+        .ok_or(())
+}
+
+/// Confirm only the anchor disclosed by the review. The backend revalidates
+/// both terminal identities before every document CAS attempt.
+pub fn place_stored(
+    view: &View,
+    identity: &Recoverable,
+    anchor: Option<SplitAnchor>,
+) -> Result<Action, ReviewDenied> {
+    if review_stored_placement(view, identity)? != anchor {
+        return Err(ReviewDenied::fix("The split anchor changed; review again"));
+    }
+    let Some(anchor) = anchor else {
+        // No split: a plain new-tab placement needs no live anchor.
+        if identity
+            .placement()
+            .is_some_and(|placement| placement.split.is_some())
+        {
+            return Err(ReviewDenied::fix(
+                "The stored split has no reviewed anchor; review again",
+            ));
+        }
+        return Ok(Action::PlaceSession(Box::new(identity.clone())));
+    };
+    let facts = identity
+        .facts()
+        .ok_or_else(|| ReviewDenied::fix("This attempt has no exact terminal to place"))?;
+    Ok(Action::PlaceProvenSession {
+        identity: Box::new(identity.clone()),
+        proof: Box::new(PlacementProof {
+            request: identity.request().to_owned(),
+            core: identity.core().to_owned(),
+            route: identity.route().clone(),
+            facts,
+            anchor: Some(anchor),
+        }),
+    })
 }
 
 /// Reconcile a stored identity. It never launches.
@@ -413,11 +526,24 @@ pub fn review(view: &View, mut request: SessionRequest) -> Result<Review, Review
             "This request was already submitted; reconcile it instead",
         ));
     }
-    super::rpc::validate_creation(&request.creation, &document).map_err(ReviewDenied::fix)?;
+    // The split's exact incarnation is frozen from the current watch before
+    // the plan is derived, so the persisted plan carries the identity this
+    // review observed and never one read again later.
+    if let Change::Split { target, .. } = &request.creation.edit.change {
+        let anchor = watched_split_anchor(view, target)?;
+        if request.creation.edit.incarnations.get(target) != Some(&anchor.created_ms) {
+            return Err(ReviewDenied::fix("The split anchor changed; review again"));
+        }
+        request.split_anchor = Some(anchor);
+    } else {
+        request.split_anchor = None;
+    }
     // The reviewed placement is derived once, here, and carried through
     // submit; a later live cwd never replaces it.
     let placement =
         super::session_launch::placement_of(&request, &document).map_err(ReviewDenied::fix)?;
+    super::session_launch::validate_placement(&request, &placement, &document)
+        .map_err(ReviewDenied::fix)?;
     // The exact unresolved ids: the caller shows these and, only if the
     // operator acknowledges each, submits with them in `acknowledged`.
     let mut acknowledged: Vec<String> =

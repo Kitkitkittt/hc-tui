@@ -19,6 +19,8 @@ All notable changes to hc-tui are documented here. The format follows
   or zooms. Existing shared zoom remains the default.
 - Resolve uncertain shell launches by the original request, without dispatching
   a replacement or switching the shared active pane during placement.
+- Recover an existing split by its original request only while the original
+  anchor incarnation is live in the saved tab.
 - Default workspace, tab and split shortcuts use the guarded shell path.
   On Core versions without conditional attach, new managed shells are
   read-only; relayed creation and placement requiring promotion are blocked.

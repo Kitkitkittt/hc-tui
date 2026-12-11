@@ -42,6 +42,18 @@ pub(super) async fn update_typed(
     client: &Client,
     mut apply: impl FnMut(&mut Document) -> Result<(), String>,
 ) -> Result<Written, CasError> {
+    try_update(client, |document| apply(document).map(|()| true))
+        .await?
+        .ok_or_else(no_change)
+}
+
+/// The CAS loop over one document. An apply that reports `false` changed
+/// nothing, so this returns `None` without storing an override or sending
+/// `doc.set` — never a conflict, never a retry.
+pub(super) async fn try_update(
+    client: &Client,
+    mut apply: impl FnMut(&mut Document) -> Result<bool, String>,
+) -> Result<Option<Written>, CasError> {
     for _ in 0..8 {
         let current = client
             .doc_get(DocGetParams {
@@ -51,7 +63,9 @@ pub(super) async fn update_typed(
             .await
             .map_err(|e| CasError::NotWritten(e.to_string()))?;
         let mut document = Document::decode(current.value).map_err(CasError::NotWritten)?;
-        apply(&mut document).map_err(CasError::NotWritten)?;
+        if !apply(&mut document).map_err(CasError::NotWritten)? {
+            return Ok(None);
+        }
         let value =
             serde_json::to_value(&document).map_err(|e| CasError::NotWritten(e.to_string()))?;
         if serde_json::to_vec(&value)
@@ -73,12 +87,12 @@ pub(super) async fn update_typed(
             .await
         {
             Ok(result) if current.version.checked_add(1) == Some(result.version) => {
-                return Ok(Written {
+                return Ok(Some(Written {
                     core: client.core().id.clone(),
                     document,
                     version: result.version,
                     created: None,
-                });
+                }));
             }
             Ok(result) => {
                 return Err(CasError::Unobserved(format!(
@@ -111,6 +125,12 @@ pub(super) async fn update_typed(
     Err(CasError::NotWritten(
         "Layout kept changing; retry the action".into(),
     ))
+}
+
+/// `update_typed`'s outcome for an apply that changed nothing. Every
+/// unrelated caller's apply always writes, so this is unreachable there.
+fn no_change() -> CasError {
+    CasError::NotWritten("Nothing to write".into())
 }
 
 /// One fresh read of the owned document at its version.
@@ -217,7 +237,9 @@ pub(super) async fn run(
         ],
         Action::CancelSession(_) => &["doc.get", "doc.set"],
         Action::ReconcileSession { .. } => &["doc.get", "doc.set", "terminal.get", "terminal.list"],
-        Action::PlaceSession(_) => &["doc.get", "doc.set", "terminal.get"],
+        Action::PlaceSession(_) | Action::PlaceProvenSession { .. } => {
+            &["doc.get", "doc.set", "terminal.get"]
+        }
     };
     for method in required {
         if let Some(reason) = client.explain_unavailable(method) {
@@ -225,9 +247,17 @@ pub(super) async fn run(
         }
     }
     match request.action {
-        Action::Edit(edit) => update(client, |document| edit.apply(document))
-            .await
-            .map(|w| Outcome::Written(Box::new(w))),
+        Action::Edit(edit) => {
+            // A no-op against the authoritative document — a resize with no
+            // eligible split, for example — writes nothing: no stored tab
+            // override, no `doc.set`, no failure. `try_update` re-reads and
+            // re-applies after a conflict, so a conflict that turns the edit
+            // into a no-op writes nothing either.
+            try_update(client, |document| edit.apply(document))
+                .await
+                .map(|written| written.map_or(Outcome::Done, |w| Outcome::Written(Box::new(w))))
+                .map_err(|error| error.to_string())
+        }
         Action::Create(mut creation) => {
             super::adoption::prepare(client, &mut creation).await?;
             let current = client
@@ -417,6 +447,9 @@ pub(super) async fn run(
         Action::PlaceSession(identity) => {
             super::session_place::place_stored(client, *identity).await
         }
+        Action::PlaceProvenSession { identity, proof } => {
+            super::session_place::place_proven(client, *identity, *proof).await
+        }
         action => rpc_actions::run_action(client, action).await,
     }
 }
@@ -465,5 +498,5 @@ pub(super) fn validate_creation(creation: &Creation, document: &Document) -> Res
         }
         _ => return Err("Invalid creation placement".into()),
     }
-    edit.apply(&mut probe)
+    edit.apply(&mut probe).map(|_| ())
 }

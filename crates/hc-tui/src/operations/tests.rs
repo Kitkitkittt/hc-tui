@@ -31,12 +31,21 @@ pub(super) async fn hello_with(core: &mut FakeCore, methods: &[&str], features: 
     core.answer_hello(true, methods, features).await;
 }
 
+/// The reviewed split anchor the session wire fixtures use: `t1` as the
+/// local watcher last saw it.
+pub(super) const SPLIT_ANCHOR: (&str, u64) = ("t1", 700);
+
+/// The exact reviewed incarnation of [`SPLIT_ANCHOR`]'s target.
+pub(super) const SPLIT_ANCHOR_PID: u32 = 100;
+
 pub(super) fn edit(change: Change) -> Edit {
     Edit {
         tab: "0:/space:4:work/tab:3:tab".into(),
         space: "0:/space:4:work".into(),
-        fallback: Tree::pane("t1"),
-        incarnations: BTreeMap::new(),
+        fallback: Tree::pane(SPLIT_ANCHOR.0),
+        // The shared split fixture carries its target's reviewed incarnation,
+        // so a session built from it satisfies the dispatch anchor gate.
+        incarnations: BTreeMap::from([(SPLIT_ANCHOR.0.to_owned(), SPLIT_ANCHOR.1)]),
         change,
     }
 }
@@ -421,6 +430,69 @@ async fn an_image_upload_falls_back_to_one_put_without_the_capability() {
         _ => panic!("expected a Put outcome"),
     }
     server.await.unwrap();
+}
+
+/// The write boundary's own fence: `terminal.get` is the authority for
+/// the incarnation check, and its record carries the managed-shell label
+/// even when this watcher's publish never proved it. Such a target is
+/// refused before `terminal.put` and before `terminal.put_begin` — the
+/// whole and the pieces path both, with every capability advertised.
+#[tokio::test]
+async fn an_image_upload_to_a_managed_terminal_writes_nothing() {
+    for pieces in [false, true] {
+        let (mut store, core) = store();
+        let server = tokio::spawn(async move {
+            let mut core = core;
+            hello_with(
+                &mut core,
+                &[
+                    "terminal.get",
+                    "terminal.put",
+                    "terminal.put_begin",
+                    "terminal.put_chunk",
+                    "terminal.put_finish",
+                    "terminal.put_abort",
+                ],
+                &[hc_proto::hello::feature::PUT_CHUNKS],
+            )
+            .await;
+            let get = next(&mut core, "terminal.get").await;
+            assert_eq!(get["params"]["terminal"], "t7");
+            let mut managed = testcore::minimal_terminal();
+            managed["labels"] = json!({
+                crate::operations::session::WORKFLOW_LABEL: "request-1",
+            });
+            core.reply(&get["id"], managed).await;
+            // Nothing may follow the check: a frame here is a put call.
+            let extra = core.try_read_frame().await;
+            (core, extra)
+        });
+        store
+            .submit(request(Action::PutImage {
+                terminal: "t7".into(),
+                created_ms: 1_700_000_000_000,
+                name: "clipboard-1.png".into(),
+                bytes: vec![0x41u8; 64],
+                pieces,
+            }))
+            .unwrap();
+        let result = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Err(refused) = result else {
+            panic!("a managed terminal must refuse the upload");
+        };
+        assert!(
+            refused.contains("managed shell"),
+            "pieces={pieces}: {refused}"
+        );
+        let (_, extra) = server.await.unwrap();
+        assert!(
+            extra.is_none(),
+            "pieces={pieces}: neither put nor put_begin reached the core"
+        );
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use super::snapshot::{ClientEndpointId, ClientEndpointStatus, ClientShellEndpoint};
 use super::status::AgentStatus;
 use super::text_editor::TextEditor;
-use crate::operations::session::{Placement, Recoverable, Route, Stage};
+use crate::operations::session::{Finished, Placement, Recoverable, Route, SplitAnchor, Stage};
 
 /// What the manager may offer for one stored attempt. Each variant names one
 /// explicit, press-only action; a receipt offers none and never dispatches.
@@ -90,56 +90,73 @@ pub(crate) struct ReceiptView {
     /// confirmed at when the record carries one.
     pub(crate) placement: String,
     pub(crate) version: Option<u64>,
+    /// Only a split review carries the exact watched anchor it disclosed.
+    pub(crate) anchor: Option<SplitAnchor>,
     /// `Some` for a placement confirm: the card states that `y` applies
     /// exactly this stored placement and `Esc` sends nothing.
     pub(crate) confirm_place: bool,
+    /// The finished disposition the stored record proves, when it is
+    /// finished. A retirement is displayed from this, never inferred.
+    pub(crate) disposition: Option<Finished>,
 }
 
 impl ReceiptView {
     /// From a stored `Placed` row. Its version is shown only when the
-    /// receipt agrees with the row's terminal identity.
+    /// receipt agrees with the row's terminal identity. A `NotDispatched`
+    /// record is shown as exactly that: it names no terminal, so it can never
+    /// read as a placed, live or attachable one.
     pub(crate) fn of(record: &Recoverable) -> Self {
-        let facts = record.facts();
-        let version = facts
-            .as_ref()
-            .and_then(|facts| record.confirmed_placement_version(facts));
-        Self {
-            core: record.core().to_owned(),
-            request: record.request().to_owned(),
-            address: facts
-                .as_ref()
-                .map(|facts| facts.address.clone())
-                .unwrap_or_else(|| "no recorded address".into()),
-            created_ms: facts
-                .as_ref()
-                .map(|facts| facts.created_ms)
-                .unwrap_or_default(),
-            pid: facts.as_ref().and_then(|facts| facts.pid),
-            placement: placement_label(record.placement()),
-            version,
-            confirm_place: false,
-        }
+        Self::from_record(record, None, false)
     }
 
     /// The confirm card for a `Created` attempt: the same exact stored
     /// identity and placement, disclosed before any placement CAS is taken.
-    pub(crate) fn confirm_placement(record: &Recoverable) -> Self {
-        let facts = record.facts();
+    ///
+    /// The card's terminal facts are the record's own created terminal, never
+    /// the anchor's: `y` applies exactly that stored attempt, and the split
+    /// anchor it would be placed against is disclosed separately.
+    pub(crate) fn confirm_placement(record: &Recoverable, anchor: Option<SplitAnchor>) -> Self {
+        Self::from_record(record, anchor, true)
+    }
+
+    fn from_record(record: &Recoverable, anchor: Option<SplitAnchor>, confirm_place: bool) -> Self {
+        let disposition = Finished::of(record);
+        // A retirement is the one record whose terminal must never be shown:
+        // it names none, and stale facts on it would read as a placed one.
+        let facts = record
+            .facts()
+            .filter(|_| disposition != Some(Finished::NotDispatched));
+        // Only a placed row can be confirmed by a stored receipt, so any
+        // other row never claims one.
+        let version = if disposition == Some(Finished::Placed) {
+            facts
+                .as_ref()
+                .and_then(|facts| record.confirmed_placement_version(facts))
+        } else {
+            None
+        };
+        let address = match (disposition, facts.as_ref()) {
+            (_, Some(facts)) => facts.address.clone(),
+            (Some(Finished::NotDispatched), None) => "no terminal · not dispatched".into(),
+            _ => "no recorded address".into(),
+        };
         Self {
             core: record.core().to_owned(),
             request: record.request().to_owned(),
-            address: facts
-                .as_ref()
-                .map(|facts| facts.address.clone())
-                .unwrap_or_else(|| "no recorded address".into()),
+            address,
             created_ms: facts
                 .as_ref()
                 .map(|facts| facts.created_ms)
                 .unwrap_or_default(),
             pid: facts.as_ref().and_then(|facts| facts.pid),
-            placement: placement_label(record.placement()),
-            version: None,
-            confirm_place: true,
+            placement: match disposition {
+                Some(Finished::NotDispatched) => "none: retired before dispatch".into(),
+                _ => placement_label(record.placement()),
+            },
+            version,
+            anchor,
+            confirm_place,
+            disposition,
         }
     }
 }
@@ -223,9 +240,9 @@ pub(crate) struct NavigatorState {
     /// Absent when the durable attempt ledger could not be read: unknown
     /// coverage, never an empty list.
     pub(crate) recovery: Option<Vec<crate::operations::session::Recoverable>>,
-    /// True when the unresolved and placed-history reads both succeeded, so a
-    /// confirm can prove its record is still listed rather than trusting a
-    /// list a fresh read can no longer reproduce.
+    /// True when the unresolved, placed and retirement reads all succeeded,
+    /// so a confirm can prove its record is still listed rather than trusting
+    /// a list a fresh read can no longer reproduce.
     pub(crate) recovery_known: bool,
     /// The bounded placed history for this Core and route, newest first.
     pub(crate) receipts: Vec<ReceiptView>,
@@ -240,6 +257,12 @@ pub(crate) struct NavigatorState {
     /// rebuilt from a later read: a same-key change of placement or
     /// incarnation must force a new review.
     pub(crate) reviewed: Option<Box<Recoverable>>,
+    /// Retained retirements for this route, including records outside the
+    /// default window. Search can locate each exact request; none dispatch.
+    pub(crate) retired: Vec<ReceiptView>,
+    /// True when the retirement read failed, so an empty `retired` is unknown
+    /// coverage and never a proven absence of retirements.
+    pub(crate) retired_unknown: bool,
 }
 
 /// One drawn card's material content, in the order it is shown. The renderer
@@ -257,31 +280,72 @@ impl NavigatorState {
     /// open. Empty of geometry: the fit is measured by the caller.
     pub(crate) fn card_lines(&self) -> Option<CardLines> {
         let receipt = self.receipt.as_deref()?;
-        let facts = format!(
-            "{} · {} ms · pid {}",
-            receipt.address,
-            receipt.created_ms,
-            match receipt.pid {
-                Some(pid) => pid.to_string(),
-                None => "none".into(),
-            }
-        );
         if receipt.confirm_place {
             // Only a retained reviewed record can produce a confirm card.
             self.reviewed.as_deref()?;
+            // The created terminal this confirm applies, named field by
+            // field: its address, creation time and pid, the record's own and
+            // never the anchor's. A field the record lacks is shown as absent
+            // rather than inherited from the live watch.
+            let created_pid = match receipt.pid {
+                Some(pid) => pid.to_string(),
+                None => "none".into(),
+            };
+            let created_ms = match receipt.created_ms {
+                0 => "none".to_owned(),
+                ms => format!("{ms} ms"),
+            };
+            let mut lines = vec![
+                " Confirm stored placement?".to_owned(),
+                format!(" Core {}", crate::sidebar::text::clean(&receipt.core)),
+                format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
+                format!(
+                    " Created address {}",
+                    crate::sidebar::text::clean(&receipt.address)
+                ),
+                format!(" Created at {created_ms} · pid {created_pid}"),
+                format!(" Placement {}", receipt.placement),
+            ];
+            if let Some(anchor) = &receipt.anchor {
+                // The anchor is what the split is placed against: disclosure
+                // only, and never confused with the terminal being placed.
+                lines.push(format!(
+                    " Split anchor {} · {} ms · pid {}",
+                    crate::sidebar::text::clean(&anchor.address),
+                    anchor.created_ms,
+                    anchor.pid,
+                ));
+                lines.push(" Core cannot atomically guard the anchor against replacement".into());
+            }
+            lines.push(" `y` applies the reviewed placement; Esc sends nothing".into());
             Some(CardLines {
-                lines: vec![
-                    " Confirm stored placement?".to_owned(),
-                    format!(" Core {}", crate::sidebar::text::clean(&receipt.core)),
-                    format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
-                    format!(" Terminal {facts}"),
-                    format!(" Placement {}", receipt.placement),
-                    " `y` places exactly this stored placement; nothing is retargeted".to_owned(),
-                    " Esc sends nothing".to_owned(),
-                ],
+                lines,
                 confirm_key: Some('y'),
             })
+        } else if receipt.disposition == Some(Finished::NotDispatched) {
+            // A proven retirement names no terminal: the card says exactly
+            // that, and never borrows a placement or live fact it lacks.
+            Some(CardLines {
+                lines: vec![
+                    format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
+                    format!(" Disposition {}", Finished::NotDispatched.label()),
+                    " It was retired before dispatch; no terminal exists".to_owned(),
+                    format!(" Core {}", crate::sidebar::text::clean(&receipt.core)),
+                    " Read-only: not a live or attach fact".to_owned(),
+                    " Esc back".to_owned(),
+                ],
+                confirm_key: None,
+            })
         } else {
+            let facts = format!(
+                "{} · {} ms · pid {}",
+                receipt.address,
+                receipt.created_ms,
+                match receipt.pid {
+                    Some(pid) => pid.to_string(),
+                    None => "none".into(),
+                }
+            );
             Some(CardLines {
                 lines: vec![
                     format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
@@ -331,21 +395,26 @@ pub(crate) enum CardFit {
 
 impl NavigatorState {
     /// The offer a listed attempt's own stored record proves, or `None` when
-    /// this manager does not list that exact request id. The receipt window is
-    /// consulted for placed history, which is read-only by construction.
+    /// this manager does not list that exact request id. Both histories are
+    /// consulted first and neither has a key: an id a finished history lists
+    /// stays non-dispatching even when the same id is also unresolved.
     pub(crate) fn recovery_offer(&self, request: &str) -> Option<RecoveryOffer> {
-        if self
-            .receipts
-            .iter()
-            .any(|receipt| receipt.request == request)
-        {
+        if self.receipts.iter().any(|card| card.request == request) {
             return Some(RecoveryOffer::Receipt);
+        }
+        if self.retired.iter().any(|card| card.request == request) {
+            return Some(RecoveryOffer::Finished);
         }
         self.recovery
             .as_deref()?
             .iter()
             .find(|entry| entry.request() == request)
             .map(RecoveryOffer::of)
+    }
+
+    /// The proven-retirement history as read-only receipts.
+    pub(crate) fn retirement_views(records: &[Recoverable]) -> Vec<ReceiptView> {
+        records.iter().map(ReceiptView::of).collect()
     }
 }
 
@@ -451,6 +520,37 @@ pub(crate) fn navigator_rows(
                         .map(|(core, _)| core.clone())
                         .unwrap_or_default(),
                     request: receipt.request.clone(),
+                },
+            });
+        }
+        // Default history is short; searching uses the complete stored set.
+        let retirement_limit = if words.is_empty() { 5 } else { usize::MAX };
+        for card in navigator
+            .retired
+            .iter()
+            .filter(|card| text(&card.request))
+            .take(retirement_limit)
+        {
+            rows.push(NavigatorRow {
+                depth: 0,
+                label: "Finished attempt · not dispatched".into(),
+                meta: String::new(),
+                detail: format!(
+                    "Request {} · {} · retired before dispatch",
+                    crate::sidebar::text::clean(&card.request),
+                    RecoveryOffer::Finished.label()
+                ),
+                agent: None,
+                status: None,
+                stale: false,
+                current: false,
+                target: NavigatorTarget::RecoverSession {
+                    core: navigator
+                        .route
+                        .as_ref()
+                        .map(|(core, _)| core.clone())
+                        .unwrap_or_default(),
+                    request: card.request.clone(),
                 },
             });
         }

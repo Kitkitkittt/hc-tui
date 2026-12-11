@@ -10,6 +10,7 @@ use super::session::{
     WORKFLOW_LABEL, ledger, recoverable,
 };
 use super::session_ledger;
+use super::session_place;
 use super::tests::*;
 use super::*;
 use crate::testcore;
@@ -100,6 +101,10 @@ fn reconcile(identity: Recoverable) -> Request {
     }
 }
 
+/// The exact split-anchor identity `creation()` reviews: the shared fixture's
+/// `t1` incarnation, before any launch.
+const ANCHOR_PID: u32 = SPLIT_ANCHOR_PID;
+
 fn creation() -> Creation {
     Creation {
         params: RunParams {
@@ -143,12 +148,21 @@ fn session() -> SessionRequest {
         application: Application::Shell,
         cwd: "/home/user".into(),
         creation: creation(),
+        // The exact anchor this ordinary split review observed: a split
+        // request without it is refused before the launch.
+        split_anchor: Some(session_place::SplitAnchor {
+            address: SPLIT_ANCHOR.0.into(),
+            created_ms: SPLIT_ANCHOR.1,
+            pid: SPLIT_ANCHOR_PID,
+        }),
     }
 }
 
 fn tab_session() -> SessionRequest {
     SessionRequest {
         creation: tab_creation(),
+        // A new tab has no existing target to anchor.
+        split_anchor: None,
         ..session()
     }
 }
@@ -559,11 +573,136 @@ async fn placement_snapshot(core: &mut testcore::FakeCore, document: &Doc) {
     core.reply(&read["id"], recorded(document)).await;
 }
 
-/// The split anchor the shared `creation()` review carries: the target leaf
-/// `t1`, which this core reads back live at 700 ms. `session_place` proves it
-/// under that reviewed incarnation *after* the observed terminal, so a split
+/// A split request without its reviewed anchor never reaches the core: the
+/// dispatch refuses before the label scan, so no `terminal.list`, `terminal.run`
+/// or `doc.set` is sent, and nothing is launched from a post-launch guess.
+#[tokio::test]
+async fn a_split_request_without_a_reviewed_anchor_is_refused_before_any_call() {
+    let (mut store, mut core) = store();
+    let (mut request, placement) = split_review();
+    request.split_anchor = None;
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        // The connection ends with the store: no call of any kind arrives.
+        assert!(call_or_end(&mut core).await.is_none(), "no RPC is sent");
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::CreateSession {
+                request: Box::new(request),
+                placement: Some(placement),
+                acknowledged: vec![],
+            },
+        })
+        .unwrap();
+    let error = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .expect("a missing reviewed anchor is a refusal");
+    assert!(error.contains("matching target identity"), "{error}");
+    drop(store);
+    server.await.unwrap();
+}
+
+/// A reviewed anchor that disagrees with the reviewed tree's incarnation is
+/// refused the same way: identity comes from review, never from a live read.
+#[tokio::test]
+async fn a_split_request_whose_anchor_incarnation_disagrees_is_refused() {
+    let (mut store, mut core) = store();
+    let (mut request, placement) = split_review();
+    request
+        .creation
+        .edit
+        .incarnations
+        .insert(ANCHOR.0.into(), ANCHOR.1 + 1);
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        assert!(call_or_end(&mut core).await.is_none(), "no RPC is sent");
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::CreateSession {
+                request: Box::new(request),
+                placement: Some(placement),
+                acknowledged: vec![],
+            },
+        })
+        .unwrap();
+    let error = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .expect("a disagreeing anchor incarnation is a refusal");
+    assert!(error.contains("matching target identity"), "{error}");
+    drop(store);
+    server.await.unwrap();
+}
+
+/// The reservation validates with the same guarded placement the write will
+/// use. The reviewed tree holds `t1`; the persisted canonical root of that tab
+/// holds `t2` instead, so the split target is absent from the stored tab and
+/// the reservation refuses before any `doc.set` or `terminal.run`.
+#[tokio::test]
+async fn a_split_reservation_refuses_a_stored_root_without_the_reviewed_leaf() {
+    let (mut store, mut core) = store();
+    let (request, placement) = split_review();
+    let mut document = crate::structure::Document::default();
+    document.tabs.insert(
+        "0:/space:4:work/tab:3:tab".into(),
+        crate::structure::TabLayout {
+            root: Some(crate::structure::Tree::pane("t2")),
+            ..Default::default()
+        },
+    );
+    let doc = Doc::with(serde_json::to_value(&document).expect("the stored document"));
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        // Dispatch scans the label first; absence lets the reservation read
+        // the stored root, whose guarded apply refuses the missing leaf.
+        scan(&mut core, vec![]).await;
+        readback_doc(&mut core, &doc).await;
+        assert_no_write(&mut core, &doc).await;
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::CreateSession {
+                request: Box::new(request),
+                placement: Some(placement),
+                acknowledged: vec![],
+            },
+        })
+        .unwrap();
+    let answer = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a refused reservation still answers with its identity");
+    let Outcome::Session(result) = answer else {
+        panic!("a refused reservation answers with its session identity");
+    };
+    assert!(
+        matches!(&result.status, SessionStatus::Denied(_)),
+        "the missing stored leaf refuses, got {}",
+        show(&result.status)
+    );
+    assert!(result.written.is_none(), "nothing is written by a refusal");
+    // This store sends nothing more: its connection ends with it, so the EOF
+    // the script above waits for arrives now, not on a timer.
+    drop(store);
+    server.await.unwrap();
+}
+
+/// The split anchor the shared wire fixture reviews: the target leaf `t1`,
+/// which this core reads back live at 700 ms. `session_place` proves it under
+/// that reviewed incarnation *after* the observed terminal, so a split
 /// placement answers two `terminal.get` calls in that order.
-const ANCHOR: (&str, u64) = ("t1", 700);
+const ANCHOR: (&str, u64) = SPLIT_ANCHOR;
 
 /// The exact live proof the placement reads before its CAS: `terminal.get`
 /// under the observed address, answered with the same incarnation.
@@ -574,12 +713,28 @@ async fn prove_terminal(core: &mut testcore::FakeCore, address: &str, created_ms
 }
 
 /// The whole exact live proof of a split placement: the observed terminal
-/// first, then the reviewed anchor at its reviewed incarnation.
-async fn prove_split(core: &mut testcore::FakeCore) {
-    prove_terminal(core, "t9", 900).await;
+/// first, then the reviewed anchor at its reviewed incarnation. A recovered
+/// attempt stores its origin epoch, so its read-back reports one.
+async fn prove_split_in(core: &mut testcore::FakeCore, epoch: Option<&str>) {
+    let record = created("t9", 900);
+    let get = next(core, "terminal.get").await;
+    assert_eq!(get["params"]["terminal"], "t9");
+    core.reply(
+        &get["id"],
+        match epoch {
+            Some(epoch) => in_epoch(record, epoch),
+            None => record,
+        },
+    )
+    .await;
     let get = next(core, "terminal.get").await;
     assert_eq!(get["params"]["terminal"], ANCHOR.0);
     core.reply(&get["id"], created(ANCHOR.0, ANCHOR.1)).await;
+}
+
+/// The immediate path's proof: the launch recorded no origin epoch of its own.
+async fn prove_split(core: &mut testcore::FakeCore) {
+    prove_split_in(core, None).await;
 }
 
 /// The split placement's fresh read, its exact live proof and the one write
@@ -590,17 +745,11 @@ async fn split_placement(core: &mut testcore::FakeCore, document: &Doc) -> Value
     next_write(core, document).await
 }
 
-/// The reviewed ordinary split `session()` places. `creation()` leaves the
-/// incarnation map empty, which a split placement refuses before any live
-/// read, so the review carries the anchor's incarnation its exact proof is
-/// fenced against.
+/// The reviewed ordinary split `session()` places. The reviewed tree carries
+/// the anchor's incarnation and the request its reviewed `SplitAnchor`, the
+/// exact identity every placement proof is fenced against.
 fn split_review() -> (SessionRequest, Box<session::Placement>) {
-    let mut session = session();
-    session
-        .creation
-        .edit
-        .incarnations
-        .insert(ANCHOR.0.into(), ANCHOR.1);
+    let session = session();
     let placement = reviewed(&session);
     (session, placement)
 }
@@ -714,15 +863,30 @@ async fn reconcile_of_a_placed_row_without_its_receipt_is_unknown() {
     }
 }
 
+/// The live watch the reviewed split anchor is frozen from: the shared
+/// fixture's target, live at its reviewed incarnation.
+fn anchored_view() -> hc_proto::watch::View {
+    anchored_view_over(with_document(&crate::structure::Document::default()))
+}
+
+/// [`anchored_view`] over an existing view, keeping its document and links.
+fn anchored_view_over(mut view: hc_proto::watch::View) -> hc_proto::watch::View {
+    let mut anchor = crate::sidebar::fixture::term(SPLIT_ANCHOR.0);
+    anchor.created_ms = SPLIT_ANCHOR.1;
+    anchor.pid = Some(SPLIT_ANCHOR_PID);
+    view.inventory_mut().replace(1, vec![anchor]);
+    view
+}
+
 #[test]
 fn review_and_cancel_send_nothing() {
     // A review on an offline view is refused; nothing is written or sent.
     let mut view = with_document(&crate::structure::Document::default());
     view.rpc = Link::Stopped;
-    assert!(session::review(&view, session()).is_err());
+    assert!(session::review(&view, tab_session()).is_err());
     // A remote route is a blocked review, not a launch.
     let view = with_document(&crate::structure::Document::default());
-    let mut remote = session();
+    let mut remote = tab_session();
     remote.target.route = Route::Machine("a8f3".into());
     assert!(matches!(
         session::review(&view, remote),
@@ -730,7 +894,7 @@ fn review_and_cancel_send_nothing() {
     ));
     // With no unresolved attempt, a review shows an empty acknowledgement
     // set, and cancelling it consumes the only launch handle.
-    let view = with_document(&crate::structure::Document::default());
+    let view = anchored_view();
     let review = session::review(&view, session()).expect("an offline-free review");
     assert!(
         review
@@ -900,7 +1064,7 @@ async fn a_lost_placement_ack_is_ready_when_the_fresh_document_shows_it_placed()
 }
 
 #[tokio::test]
-async fn a_lost_placement_ack_exposes_the_created_terminal() {
+async fn a_lost_placement_ack_stays_unknown_and_is_never_replayed() {
     let (mut store, mut core) = store();
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
@@ -916,9 +1080,9 @@ async fn a_lost_placement_ack_exposes_the_created_terminal() {
             "the placement writes the core's exact address"
         );
         reply_error(&mut core, &place, "internal").await;
-        // Nothing placed this request: the confirming read still shows the
-        // created record, so the terminal is exposed for recovery and its
-        // stage is noted, never launched again.
+        // The read-back shows no matching receipt, but that does not fence
+        // the uncertain write: the attempt stays `Unknown`, is never replayed,
+        // and no second `doc.set` is sent.
         readback_doc(&mut core, &document).await;
         assert_no_write(&mut core, &document).await;
     });
@@ -929,13 +1093,84 @@ async fn a_lost_placement_ack_exposes_the_created_terminal() {
             .unwrap()
             .unwrap(),
     );
-    let SessionStatus::Unplaced(facts) = &result.status else {
-        panic!("expected Unplaced, got {}", show(&result.status));
+    let SessionStatus::Unknown(note) = &result.status else {
+        panic!("expected Unknown, got {}", show(&result.status));
     };
-    assert_eq!((facts.address.as_str(), facts.created_ms), ("t9", 900));
+    assert!(
+        note.contains("may still land") && note.contains("do not replay"),
+        "{note}"
+    );
     assert_eq!(result.identity.stage, Stage::Created);
+    let facts = result
+        .identity
+        .facts()
+        .expect("the created terminal is known");
+    assert_eq!((facts.address.as_str(), facts.created_ms), ("t9", 900));
     // This store sends nothing more: its connection ends with it, so the EOF
     // the script above waits for arrives now, not on a timer.
+    drop(store);
+    server.await.unwrap();
+}
+
+/// The first CAS attempt conflicts; the retry re-reads the layout and then
+/// re-proves both identities. The anchor now reports the same `created_ms`
+/// but another pid, so the retry refuses from its own fresh proof and sends
+/// no second `doc.set`.
+#[tokio::test]
+async fn a_conflict_followed_by_a_same_ms_changed_pid_anchor_sends_no_second_cas() {
+    let (mut store, mut core) = store();
+    let (_, attempt) = recovered_split_attempt();
+    let proof = split_proof(&attempt);
+    let (stored_doc, _) = split_document(&attempt);
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        let mut document = Doc::with(stored_doc);
+        // The first attempt: its snapshot, its dual proof, then one CAS.
+        placement_snapshot(&mut core, &document).await;
+        prove_split_in(&mut core, Some("epoch-1")).await;
+        let first = next_write(&mut core, &document).await;
+        // Another writer advanced the layout before that write landed.
+        document.version += 1;
+        reply_error(&mut core, &first, "conflict").await;
+        // The retry re-reads the row and re-proves; the anchor is the same
+        // address and millisecond but a different live process.
+        placement_snapshot(&mut core, &document).await;
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], "t9");
+        core.reply(&get["id"], in_epoch(created("t9", 900), "epoch-1"))
+            .await;
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], ANCHOR.0);
+        let mut replaced = created(ANCHOR.0, ANCHOR.1);
+        replaced["pid"] = json!(ANCHOR_PID + 1);
+        core.reply(&get["id"], replaced).await;
+        // No second `doc.set` may follow the refused proof.
+        assert_no_write(&mut core, &document).await;
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::PlaceProvenSession {
+                identity: Box::new(attempt),
+                proof: Box::new(proof),
+            },
+        })
+        .unwrap();
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let SessionStatus::Denied(reason) = &result.status else {
+        panic!(
+            "expected the replaced anchor to refuse, got {}",
+            show(&result.status)
+        );
+    };
+    assert!(reason.contains("replaced since review"), "{reason}");
+    assert_eq!(result.identity.stage, Stage::Created);
+    assert!(result.written.is_none(), "no layout write is claimed");
     drop(store);
     server.await.unwrap();
 }
@@ -948,32 +1183,33 @@ async fn a_cas_replay_over_a_placed_record_applies_no_structural_edit() {
     // but its own terminal, so only the receipt identity differs.
     let mut foreign = serde_json::to_value(&*placement).expect("the reviewed plan");
     foreign["receipt"] = json!({"address":"t8","created_ms":800,"pid":100,
-        "version":5,"epoch":""});
+        "version":5,"epoch":"epoch-1"});
     let placed = json!({"schema":1,"sessions":{REQUEST: {
         "core":"core-fake-1","route":"Local","request":REQUEST,
         "stage":"placed","cwd":"/home/user","argv":[],
-        "address":"t8","created_ms":800,"pid":100,
+        "address":"t8","created_ms":800,"pid":100,"epoch":"epoch-1",
         "placement":foreign}}});
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
         let mut document = Doc::new();
         launch_to_placement(&mut core, &mut document).await;
         // Another client placed this request first; our own CAS attempt still
-        // stages the reviewed edit over the created row and is refused.
+        // stages the reviewed edit over the created row and conflicts.
         placement_snapshot(&mut core, &document).await;
         prove_split(&mut core).await;
         let place = next_write(&mut core, &document).await;
         assert_eq!(place["params"]["version"], document.version);
         reply_error(&mut core, &place, "conflict").await;
-        // The conflict's own re-read names this request placed with another
-        // terminal, so the staged edit is refused; the uncertain answer is
-        // then read back once more.
-        for _ in 0..2 {
-            let read = next(&mut core, "doc.get").await;
-            core.reply(&read["id"], json!({"value": placed, "version": 9}))
-                .await;
-        }
-        // No write and no second structural edit follow.
+        // The conflict exposes a placed row. The retry re-proves both
+        // identities, then reads the foreign receipt without another CAS.
+        let document = Doc {
+            value: placed,
+            version: 9,
+        };
+        placement_snapshot(&mut core, &document).await;
+        prove_split(&mut core).await;
+        placement_snapshot(&mut core, &document).await;
+        assert_no_write(&mut core, &document).await;
     });
     store
         .submit(Request {
@@ -1002,6 +1238,7 @@ async fn a_cas_replay_over_a_placed_record_applies_no_structural_edit() {
     assert!(reason.contains("t8"), "{reason}");
     assert_eq!(result.identity.stage, Stage::Created);
     assert!(result.written.is_none(), "no layout write is claimed");
+    drop(store);
     server.await.unwrap();
 }
 
@@ -1994,7 +2231,7 @@ fn a_placed_or_not_dispatched_record_never_blocks_a_new_explicit_session() {
             "other": {"core":"core-fake-1","route":"Local","request":"other","stage":"reserved"}
         }),
     );
-    let view = with_document(&document);
+    let view = anchored_view_over(with_document(&document));
     let review = session::review(&view, session()).expect("the view is online");
     // Only the unresolved attempts on this core and route are shown, sorted,
     // and each is required before the reservation accepts a fresh launch.
@@ -2014,7 +2251,7 @@ fn an_explicit_distinct_launch_needs_every_exact_acknowledgement() {
             "other": {"core":"core-fake-1","route":"Local","request":"other","stage":"reserved"}
         }),
     );
-    let view = with_document(&document);
+    let view = anchored_view_over(with_document(&document));
     let review = session::review(&view, session()).expect("the view is online");
     let Action::CreateSession { acknowledged, .. } = review.submit() else {
         panic!("expected a launch");
@@ -2397,18 +2634,17 @@ async fn a_recovered_new_tab_places_from_the_ledger_without_a_launch() {
 #[tokio::test]
 async fn a_recovered_split_is_refused_with_nothing_sent() {
     let (mut store, mut core) = store();
-    let attempt = {
-        let placement = Box::new(
-            super::session_launch::placement_of(&session(), &crate::structure::Document::default())
-                .expect("a reviewed split"),
-        );
-        created_attempt(&placement)
-    };
+    let (_, attempt) = recovered_split_attempt();
+    // The stored ledger names the created split and its durable target root,
+    // so only the missing card proof can refuse it.
+    let (stored_doc, _) = split_document(&attempt);
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
-        // A refused recovered split reads the document, then sends nothing.
-        let read = next(&mut core, "doc.get").await;
-        core.reply(&read["id"], recorded(&Doc::new())).await;
+        // A stored split without its card proof reads the document once and
+        // then sends nothing at all: no proof, no write.
+        let document = Doc::with(stored_doc);
+        readback_doc(&mut core, &document).await;
+        assert_no_write(&mut core, &document).await;
     });
     store
         .submit(Request {
@@ -2428,6 +2664,9 @@ async fn a_recovered_split_is_refused_with_nothing_sent() {
     assert!(reason.contains("recovered split"), "{reason}");
     assert_eq!(result.identity.stage, Stage::Created);
     assert!(result.written.is_none());
+    // This store sends nothing more: the EOF the script waits for arrives
+    // now, not on a timer.
+    drop(store);
     server.await.unwrap();
 }
 
@@ -2441,18 +2680,21 @@ async fn a_same_key_placement_replacement_after_confirm_is_refused() {
         let place = split_placement(&mut core, &document).await;
         assert_eq!(stored(&place), [(Stage::Placed, Some("t9".into()))]);
         // Another writer advanced the document and rewrote this attempt's
-        // reviewed destination under the same key: the re-read CAS refuses
-        // before writing, so the replacement is never overwritten.
+        // reviewed destination under the same key. The retry re-reads the row
+        // and re-proves both identities, and its own staged plan disagrees, so
+        // it refuses before any second CAS.
         reply_error(&mut core, &place, "conflict").await;
         let mut replaced = document.value.clone();
         replaced["sessions"][REQUEST]["placement"]["tab"] = json!("0:/space:4:work/tab:3:other");
+        document.version += 1;
         let read = next(&mut core, "doc.get").await;
         core.reply(
             &read["id"],
-            json!({"value": replaced, "version": document.version + 1}),
+            json!({"value": replaced, "version": document.version}),
         )
         .await;
-        // Definite refusal: no second write and no second terminal.get.
+        prove_split(&mut core).await;
+        assert_no_write(&mut core, &document).await;
     });
     store.submit(split_request()).unwrap();
     let result = outcome(
@@ -2569,5 +2811,387 @@ async fn an_ambiguous_spawn_failure_stays_claimed_and_is_never_replayed() {
         result.written.is_none(),
         "an ambiguous refusal writes nothing"
     );
+    server.await.unwrap();
+}
+
+/// A stored `Created` split attempt whose reviewed tree records the anchor
+/// incarnation recovery froze: `t1` at 700 ms, pid 100.
+fn recovered_split_attempt() -> (SessionRequest, session::Recoverable) {
+    let (request, attempt) = stored_split_attempt();
+    (request, attempt)
+}
+
+/// A stored `Created` split attempt whose persisted plan keeps the original
+/// reviewed identity `t1` at 700 ms, pid 100, whichever view later reads it.
+fn stored_split_attempt() -> (SessionRequest, session::Recoverable) {
+    let (mut request, placement) = split_review();
+    let mut attempt = session_ledger::record_for(&request, *placement.clone());
+    attempt.stage = Stage::Created;
+    attempt.address = Some("t9".into());
+    attempt.created_ms = Some(900);
+    attempt.pid = Some(100);
+    attempt.epoch = "epoch-1".into();
+    request
+        .creation
+        .edit
+        .incarnations
+        .insert(ANCHOR.0.into(), ANCHOR.1);
+    (request, attempt)
+}
+
+/// The card's frozen proof for `attempt`: exactly the reviewed target at the
+/// live incarnation the watched inventory showed.
+fn split_proof(attempt: &session::Recoverable) -> session_place::PlacementProof {
+    let facts = attempt.facts().expect("exact facts");
+    session_place::PlacementProof {
+        request: attempt.request.clone(),
+        core: attempt.core.clone(),
+        route: attempt.route.clone(),
+        facts,
+        anchor: Some(session_place::SplitAnchor {
+            address: ANCHOR.0.into(),
+            created_ms: ANCHOR.1,
+            pid: 100,
+        }),
+    }
+}
+
+/// The plan's own identity survives the reload: a fresh watch that shows the
+/// same anchor incarnation is accepted, and the disclosure is the stored
+/// anchor (pid 100), not one sampled now.
+#[test]
+fn recovery_discloses_the_persisted_split_anchor() {
+    let (_, attempt) = stored_split_attempt();
+    let document = split_document(&attempt).1;
+    let mut view = with_document(&document);
+    let mut anchor = crate::sidebar::fixture::term(ANCHOR.0);
+    anchor.created_ms = ANCHOR.1;
+    anchor.pid = Some(ANCHOR_PID);
+    view.inventory_mut().replace(1, vec![anchor]);
+    let disclosed = session::review_stored_placement(&view, &attempt).expect("a live exact anchor");
+    assert_eq!(
+        disclosed,
+        Some(session_place::SplitAnchor {
+            address: ANCHOR.0.into(),
+            created_ms: ANCHOR.1,
+            pid: ANCHOR_PID,
+        })
+    );
+}
+
+/// The plan's identity survives the reload even when a different live
+/// terminal has appeared: the confirm still uses the persisted anchor for
+/// `t1`, never whatever the current watch reports first.
+#[test]
+fn recovery_confirms_the_persisted_anchor_not_the_current_watch() {
+    let (_, attempt) = stored_split_attempt();
+    let document = split_document(&attempt).1;
+    let mut view = with_document(&document);
+    // The reviewed anchor is live as stored, with an unrelated live terminal
+    // beside it: neither one stands in for the other.
+    let mut anchor = crate::sidebar::fixture::term(ANCHOR.0);
+    anchor.created_ms = ANCHOR.1;
+    anchor.pid = Some(ANCHOR_PID);
+    let mut other = crate::sidebar::fixture::term("o2");
+    other.created_ms = ANCHOR.1 + 1;
+    other.pid = Some(ANCHOR_PID + 7);
+    view.inventory_mut().replace(1, vec![anchor, other]);
+    let disclosed = session::review_stored_placement(&view, &attempt).expect("a live exact anchor");
+    let Some(session_place::SplitAnchor {
+        address,
+        created_ms,
+        pid,
+    }) = disclosed
+    else {
+        panic!("a split disclosure names its anchor");
+    };
+    assert_eq!(
+        (address.as_str(), created_ms, pid),
+        (ANCHOR.0, ANCHOR.1, ANCHOR_PID)
+    );
+    // The confirm builds the proven placement from that stored anchor: the
+    // only other live terminal never becomes it.
+    let action = session::place_stored(
+        &view,
+        &attempt,
+        Some(session_place::SplitAnchor {
+            address,
+            created_ms,
+            pid,
+        }),
+    )
+    .expect("the stored anchor confirms");
+    let Action::PlaceProvenSession { proof, .. } = action else {
+        panic!("a disclosed split confirms as a proven placement");
+    };
+    assert_eq!(
+        proof.anchor.map(|anchor| (anchor.address, anchor.pid)),
+        Some((ANCHOR.0.to_owned(), ANCHOR_PID)),
+        "the confirm carries the persisted anchor"
+    );
+}
+
+/// The same address at the same `created_ms`, replaced by another process
+/// before recovery opens: the persisted anchor still names pid 100, so the
+/// recovery is refused and nothing is disclosed or sent.
+#[test]
+fn recovery_refuses_a_same_ms_changed_pid_anchor() {
+    let (_, attempt) = stored_split_attempt();
+    let document = split_document(&attempt).1;
+    let mut view = with_document(&document);
+    let mut replaced = crate::sidebar::fixture::term(ANCHOR.0);
+    replaced.created_ms = ANCHOR.1;
+    replaced.pid = Some(ANCHOR_PID + 1);
+    view.inventory_mut().replace(1, vec![replaced]);
+    let refused = session::review_stored_placement(&view, &attempt)
+        .err()
+        .expect("a replacement refuses the recovery");
+    assert!(
+        matches!(refused, session::ReviewDenied::Fix(_)),
+        "{refused:?}"
+    );
+    // Even the replacement's own incarnation cannot be confirmed: the review
+    // is the only source of a disclosure, and it refused.
+    let borrowed = Some(session_place::SplitAnchor {
+        address: ANCHOR.0.into(),
+        created_ms: ANCHOR.1,
+        pid: ANCHOR_PID + 1,
+    });
+    assert!(session::place_stored(&view, &attempt, borrowed).is_err());
+}
+
+/// A split stored before the anchor was persisted has only an address, which
+/// proves nothing about the live terminal behind it: recovery refuses with
+/// the specific reason rather than borrowing the observed pid and time.
+#[test]
+fn recovery_refuses_a_legacy_address_only_split() {
+    let (_, mut attempt) = stored_split_attempt();
+    let (_, document) = split_document(&attempt);
+    let split = attempt
+        .placement
+        .as_mut()
+        .and_then(|placement| placement.split.as_mut())
+        .expect("the stored split");
+    split.anchor = None;
+    let mut view = with_document(&document);
+    let mut anchor = crate::sidebar::fixture::term(ANCHOR.0);
+    anchor.created_ms = ANCHOR.1;
+    anchor.pid = Some(ANCHOR_PID);
+    view.inventory_mut().replace(1, vec![anchor]);
+    let refused = session::review_stored_placement(&view, &attempt)
+        .err()
+        .expect("an address-only split cannot be recovered");
+    assert!(
+        matches!(&refused, session::ReviewDenied::Blocked(reason)
+            if reason == session::LEGACY_SPLIT_BLOCKED),
+        "{refused:?}"
+    );
+    // The observed incarnation is not a substitute: confirming it refuses.
+    let borrowed = Some(session_place::SplitAnchor {
+        address: ANCHOR.0.into(),
+        created_ms: ANCHOR.1,
+        pid: ANCHOR_PID,
+    });
+    assert!(session::place_stored(&view, &attempt, borrowed).is_err());
+    assert!(session::place_stored(&view, &attempt, None).is_err());
+}
+
+/// An existing `Placed` receipt is still read: a legacy address-only split
+/// record that has already been placed stays a readable finished identity and
+/// is never treated as a recovery.
+#[test]
+fn a_placed_legacy_split_receipt_stays_readable() {
+    let (_, attempt) = stored_split_attempt();
+    let (_, document) = split_document(&attempt);
+    let mut records = session_ledger::ledger(&document).expect("the ledger reads");
+    let entry = records.get_mut(REQUEST).expect("the stored attempt");
+    entry.stage = Stage::Placed;
+    // The receipt names the terminal the row actually placed, under the row's
+    // own origin epoch, exactly as the placement write stamps it.
+    let facts = entry.facts().expect("the created terminal's facts");
+    let epoch = entry.epoch.clone();
+    let placement = entry.placement.as_mut().expect("the stored plan");
+    placement.split.as_mut().expect("the stored split").anchor = None;
+    placement.receipt = Some(session_ledger::PlacementReceipt {
+        address: facts.address.clone(),
+        created_ms: facts.created_ms,
+        pid: facts.pid,
+        version: 5,
+        epoch,
+    });
+    let placed_identity = records[REQUEST].clone();
+    let mut placed = document.clone();
+    session_ledger::set_ledger(&mut placed, &records);
+    let view = with_document(&placed);
+    // Not unresolved, so no recovery card is offered for it.
+    let listed = session::recoverable(&view).expect("the ledger reads");
+    assert!(listed.is_empty(), "a placed attempt is not unresolved");
+    let receipts = session::recent_receipts(&view, 5).expect("the receipt is readable");
+    let receipt = receipts
+        .iter()
+        .find(|entry| entry.address() == Some("t9"))
+        .expect("the existing receipt stays readable");
+    assert_eq!(
+        receipt.confirmed_placement_version(&receipt.facts().expect("the placed terminal")),
+        Some(5),
+        "the address-only legacy plan still has a readable receipt"
+    );
+    // Placement of an already placed row is refused, never re-applied.
+    assert!(
+        session::review_stored_placement(&view, &placed_identity).is_err(),
+        "a placed row is not a recovery"
+    );
+}
+
+/// A tab whose durable root already holds the reviewed anchor leaf.
+fn split_document(attempt: &session::Recoverable) -> (Value, crate::structure::Document) {
+    let mut document = crate::structure::Document::default();
+    document.tabs.insert(
+        "0:/space:4:work/tab:3:tab".into(),
+        crate::structure::TabLayout {
+            root: Some(crate::structure::Tree::pane(ANCHOR.0)),
+            ..Default::default()
+        },
+    );
+    let records = std::collections::BTreeMap::from([(REQUEST.to_owned(), attempt.clone())]);
+    session_ledger::set_ledger(&mut document, &records);
+    (
+        serde_json::to_value(&document).expect("the ledger serializes"),
+        document,
+    )
+}
+
+#[tokio::test]
+async fn a_proven_recovered_split_places_from_the_stored_root_without_a_launch() {
+    let (mut store, mut core) = store();
+    let (_, attempt) = recovered_split_attempt();
+    let proof = split_proof(&attempt);
+    let (stored_doc, _) = split_document(&attempt);
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        let mut document = Doc::with(stored_doc);
+        // The fresh row read comes first, then its one dual proof.
+        placement_snapshot(&mut core, &document).await;
+        prove_split_in(&mut core, Some("epoch-1")).await;
+        let place = next_write(&mut core, &document).await;
+        assert_eq!(stored(&place), [(Stage::Placed, Some("t9".into()))]);
+        // No `terminal.run` is possible here: the task ends with the ACK.
+        land_write(&mut core, &mut document, &place).await;
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::PlaceProvenSession {
+                identity: Box::new(attempt),
+                proof: Box::new(proof),
+            },
+        })
+        .unwrap();
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let SessionStatus::Ready(facts) = &result.status else {
+        panic!("expected Ready, got {}", show(&result.status));
+    };
+    assert_eq!((facts.address.as_str(), facts.created_ms), ("t9", 900));
+    assert_eq!(result.identity.stage, Stage::Placed);
+    assert!(
+        result.written.is_some(),
+        "the confirmed document is published"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proven_split_with_a_replaced_anchor_refuses_and_writes_nothing() {
+    let (mut store, mut core) = store();
+    let (_, attempt) = recovered_split_attempt();
+    let proof = split_proof(&attempt);
+    let (stored_doc, _) = split_document(&attempt);
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        let document = Doc::with(stored_doc);
+        placement_snapshot(&mut core, &document).await;
+        // The anchor address now names a newer incarnation.
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], "t9");
+        core.reply(&get["id"], in_epoch(created("t9", 900), "epoch-1"))
+            .await;
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], ANCHOR.0);
+        core.reply(&get["id"], created(ANCHOR.0, 750)).await;
+        // No write may follow a refused anchor.
+        assert_no_write(&mut core, &document).await;
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::PlaceProvenSession {
+                identity: Box::new(attempt),
+                proof: Box::new(proof),
+            },
+        })
+        .unwrap();
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let SessionStatus::Denied(reason) = &result.status else {
+        panic!("expected Denied, got {}", show(&result.status));
+    };
+    assert!(reason.contains("replaced since review"), "{reason}");
+    assert_eq!(result.identity.stage, Stage::Created);
+    assert!(result.written.is_none(), "a replaced anchor writes nothing");
+    // This store sends nothing more: its connection ends with it, so the EOF
+    // the script above waits for arrives now, not on a timer.
+    drop(store);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proven_split_for_another_attempt_refuses_and_sends_no_write() {
+    let (mut store, mut core) = store();
+    let (_, attempt) = recovered_split_attempt();
+    let mut proof = split_proof(&attempt);
+    proof.request = "another-request".into();
+    assert_eq!(proof.anchor.as_ref().map(|a| a.pid), Some(100));
+    let (stored_doc, _) = split_document(&attempt);
+    let server = tokio::spawn(async move {
+        hello(&mut core, METHODS).await;
+        // The attempt proof is judged from one successful fresh read: the
+        // proof names another request, so it refuses before either
+        // `terminal.get` and nothing is written.
+        let document = Doc::with(stored_doc);
+        placement_snapshot(&mut core, &document).await;
+        assert_no_write(&mut core, &document).await;
+    });
+    store
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::PlaceProvenSession {
+                identity: Box::new(attempt),
+                proof: Box::new(proof),
+            },
+        })
+        .unwrap();
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let SessionStatus::Denied(reason) = &result.status else {
+        panic!("expected Denied, got {}", show(&result.status));
+    };
+    assert!(reason.contains("names another attempt"), "{reason}");
+    assert!(result.written.is_none());
+    // This store sends nothing more: its connection ends with it, so the EOF
+    // the script above waits for arrives now, not on a timer.
+    drop(store);
     server.await.unwrap();
 }

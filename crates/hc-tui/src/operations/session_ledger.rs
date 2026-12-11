@@ -1,7 +1,7 @@
 //! The durable session ledger: one additive member of the owned `hc-tui`
 //! document. It stores each reviewed attempt's identity, stage and observed
 //! facts, and enumerates the unresolved ones for a fresh start.
-use super::session::{Route, SessionFacts, SessionStatus};
+use super::session::{Route, SessionFacts, SessionStatus, SplitAnchor};
 use crate::structure::Document;
 use hc_proto::watch::View;
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,63 @@ pub fn recent_receipts(view: &View, limit: usize) -> Result<Vec<Recoverable>, St
     Ok(records)
 }
 
+/// A finished attempt's exact disposition, as the stored ledger proves it.
+/// Read-only: nothing derived here can launch, adopt, place or retire again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finished {
+    /// A confirmed placement, whose receipt names the exact terminal.
+    Placed,
+    /// A proven pre-dispatch retirement. It names no terminal at all, so it
+    /// must never be shown as a placed, live or attachable one.
+    NotDispatched,
+}
+
+impl Finished {
+    /// The disposition a stored record proves, or `None` while the attempt is
+    /// still unresolved.
+    pub fn of(record: &Recoverable) -> Option<Self> {
+        match record.stage {
+            Stage::Placed => Some(Self::Placed),
+            Stage::NotDispatched => Some(Self::NotDispatched),
+            _ => None,
+        }
+    }
+
+    /// The disposition in words, for a read-only row or card.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Placed => "placed",
+            Self::NotDispatched => "not dispatched",
+        }
+    }
+}
+
+/// The proven pre-dispatch retirements on exactly this core and route,
+/// bounded. Placed receipts have their own window (`recent_receipts`), so they
+/// are not repeated here and cannot crowd these out.
+///
+/// This is how a retirement whose acknowledgement was lost becomes visible at
+/// all: the next reader sees whatever the ledger actually holds. A retirement
+/// records no terminal time, so the order is by request id, and nothing here
+/// writes, launches, adopts or changes which records count as one attempt.
+pub fn recent_retirements(
+    view: &View,
+    core: &str,
+    route: &Route,
+    limit: usize,
+) -> Result<Vec<Recoverable>, String> {
+    let document = super::session_rpc::owned(view)?;
+    let mut records: Vec<_> = ledger(&document)?
+        .into_values()
+        .filter(|record| {
+            record.core == core && &record.route == route && record.stage == Stage::NotDispatched
+        })
+        .collect();
+    records.sort_by(|a, b| a.request.cmp(&b.request));
+    records.truncate(limit);
+    Ok(records)
+}
+
 /// The number of finished (`Placed`/`NotDispatched`) attempts retained, when
 /// the ledger holds any: those records carry no safety value and are the only
 /// ones a full document may clear to make room.
@@ -344,11 +401,21 @@ pub struct Placement {
     pub receipt: Option<PlacementReceipt>,
 }
 
-/// A split placement's reviewed target and direction.
+/// A split placement's reviewed target, direction and the target's exact
+/// reviewed incarnation.
+///
+/// `anchor` is the one source of truth for which terminal the split was
+/// reviewed against: it is frozen before the reservation and recovery compares
+/// the live record against it, so a same-address replacement is refused rather
+/// than adopted. A record written before this field (or a legacy plan that
+/// never observed a live incarnation) has none, and a stored split without one
+/// cannot be recovered from a fresh watch: its address alone proves nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitPlacement {
     pub target: String,
     pub vertical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<SplitAnchor>,
 }
 
 /// A new tab's reviewed name and workspace, when the form named it.
@@ -375,4 +442,130 @@ pub struct PlacementReceipt {
     /// The terminal's own origin epoch, when the core reports one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub epoch: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_proto::watch::{DocKey, Document as WatchDocument, Link};
+
+    const CORE: &str = "core-fake-1";
+    const RETIRED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PLACED: &str = "cccccccccccccccccccccccccccccccc";
+
+    /// One online Core whose owned document holds exactly `ledger`.
+    fn view(ledger: Value) -> View {
+        let mut document = Document::default();
+        document.extra.insert(LEDGER.into(), ledger);
+        let mut view = View::default();
+        view.link = Link::Online;
+        view.rpc = Link::Online;
+        view.inventory = std::sync::Arc::new(hc_proto::inventory::Inventory::unfiltered());
+        view.core = Some(hc_proto::hello::CoreInfo {
+            id: CORE.into(),
+            name: "fake".into(),
+            hostname: None,
+        });
+        view.documents_mut().insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            std::sync::Arc::new(WatchDocument {
+                value: serde_json::to_value(document).unwrap(),
+                version: 1,
+                fetching: false,
+                error: None,
+            }),
+        );
+        view
+    }
+
+    /// The ledger a dropped retirement acknowledgement leaves: the CAS write
+    /// landed, so the row is `NotDispatched` with no terminal of any kind.
+    fn after_dropped_retirement() -> Value {
+        serde_json::json!({
+            RETIRED: {"core": CORE, "route": "Local", "request": RETIRED,
+                "stage": "notdispatched", "cwd": "/home/user", "argv": [],
+                "claimant": "retirement-invocation",
+                "note": "cancelled before dispatch"},
+            PLACED: {"core": CORE, "route": "Local", "request": PLACED,
+                "stage": "placed", "address": "t3", "created_ms": 300,
+                "cwd": "/home/user", "argv": []},
+        })
+    }
+
+    #[test]
+    fn a_dropped_retirement_reads_back_as_exact_not_dispatched() {
+        let view = view(after_dropped_retirement());
+        let route = Route::Local;
+        // The fresh enumeration: the retired row is no longer unresolved.
+        let open = recoverable(&view).unwrap();
+        assert!(open.is_empty(), "a retirement is finished, not unresolved");
+        // It is nonetheless visible, with its exact disposition.
+        let listed = recent_retirements(&view, CORE, &route, 8).unwrap();
+        let retired = listed
+            .iter()
+            .find(|record| record.request() == RETIRED)
+            .expect("a retired attempt must be listed, never silently dropped");
+        assert_eq!(Finished::of(retired), Some(Finished::NotDispatched));
+        assert_eq!(Finished::of(retired).unwrap().label(), "not dispatched");
+        // Not dispatched names no terminal: never a placed, live or
+        // attachable one, and it is not in the placed receipt history.
+        assert!(
+            retired.facts().is_none(),
+            "a retirement has no terminal facts"
+        );
+        assert!(retired.address.is_none());
+        assert!(retired.created_ms.is_none());
+        assert!(
+            recent_receipts(&view, 8)
+                .unwrap()
+                .iter()
+                .all(|record| record.request() != RETIRED),
+            "a retirement is never a placed receipt"
+        );
+        // A placed attempt is a receipt, not a retirement, so the retirement
+        // window never repeats or crowds it out.
+        assert!(
+            listed.iter().all(|record| record.request() != PLACED),
+            "a placed attempt belongs to the receipt window"
+        );
+    }
+
+    #[test]
+    fn retirements_are_scoped_to_the_exact_core_and_route() {
+        let mut ledger = after_dropped_retirement();
+        ledger["elsewhere"] = serde_json::json!({
+            "core": "core-other", "route": "Local", "request": "elsewhere",
+            "stage": "notdispatched", "cwd": "/home/user", "argv": []});
+        let view = view(ledger);
+        let listed = recent_retirements(&view, CORE, &Route::Local, 8).unwrap();
+        assert!(
+            listed.iter().all(|record| record.core() == CORE),
+            "another core's retirement is never listed here"
+        );
+        assert!(
+            recent_retirements(&view, CORE, &Route::Machine("m1".into()), 8)
+                .unwrap()
+                .is_empty(),
+            "another route's retirements are never listed here"
+        );
+        // The window is bounded.
+        assert_eq!(
+            recent_retirements(&view, CORE, &Route::Local, 1)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unreadable_ledger_is_an_error_not_an_empty_retirement_history() {
+        let view = view(serde_json::json!("not a ledger"));
+        assert!(
+            recent_retirements(&view, CORE, &Route::Local, 8).is_err(),
+            "unknown coverage must never read as an empty retirement set"
+        );
+    }
 }

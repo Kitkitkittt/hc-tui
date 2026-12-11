@@ -21,6 +21,8 @@ const CREATED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PLACED: &str = "cccccccccccccccccccccccccccccccc";
 const UNKNOWN: &str = "dddddddddddddddddddddddddddddddd";
 const ELSEWHERE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const RETIRED: &str = "ffffffffffffffffffffffffffffffff";
+const RETIRED_FAR: &str = "99999999999999999999999999999999";
 
 fn pending(app: &mut App) {
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
@@ -28,17 +30,60 @@ fn pending(app: &mut App) {
 }
 
 fn insert_document(app: &mut App, value: serde_json::Value) {
+    // The one key the app itself reads and writes, never a hand-built one: a
+    // fixture cannot publish the ledger where the app will not find it.
     app.view.documents_mut().insert(
-        hc_proto::watch::DocKey {
-            machine: None,
-            name: "hc-tui".into(),
-        },
+        crate::app::shared::key(),
         Arc::new(hc_proto::watch::Document {
             value,
             version: 1,
             ..Default::default()
         }),
     );
+}
+
+fn owned_document(sessions: serde_json::Value) -> Document {
+    let mut document = Document::default();
+    document.extra.insert(LEDGER.into(), sessions);
+    document
+}
+
+/// A document that moved under the open manager: the same reservation claimed,
+/// and another one retired before dispatch. It is one whole document moved in
+/// a single publish, carrying every other row of `ledger()` unchanged.
+fn moved_document() -> Document {
+    let mut moved = ledger();
+    moved[RESERVED]["stage"] = json!("claimed");
+    moved[RETIRED] = json!({
+        "core": CORE, "route": Route::Local, "request": RETIRED,
+        "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
+        "note": "cancelled before dispatch",
+    });
+    owned_document(moved)
+}
+
+/// The same document with `CREATED` reviewed as a split on the live `ta`.
+fn split_document() -> Document {
+    let mut document = owned_document(ledger());
+    document.tabs.insert(
+        "0:/space:1:work/tab:1:new".into(),
+        crate::structure::TabLayout {
+            root: Some(crate::structure::Tree::pane("ta")),
+            ..Default::default()
+        },
+    );
+    let mut split = ledger();
+    split[CREATED]["placement"] = json!({
+        "tab": "0:/space:1:work/tab:1:new",
+        "space": "0:/space:1:work",
+        "split": {
+            "target": "ta",
+            "vertical": false,
+            "anchor": { "address": "ta", "created_ms": 700, "pid": 100 },
+        },
+    });
+    document.extra.insert(LEDGER.into(), split);
+    document
 }
 
 /// An online Core with no terminals and a readable layout document. The
@@ -393,17 +438,7 @@ fn a_moved_record_sends_nothing_and_an_unknown_never_reads_as_success() {
     select(&mut app, RESERVED);
     // The reservation is claimed under the manager: `x` must re-read it and
     // find nothing to retire, so nothing is sent.
-    let mut claimed = ledger();
-    claimed[RESERVED]["stage"] = json!("claimed");
-    insert_document(
-        &mut app,
-        serde_json::to_value({
-            let mut document = Document::default();
-            document.extra.insert(LEDGER.into(), claimed);
-            document
-        })
-        .unwrap(),
-    );
+    insert_document(&mut app, serde_json::to_value(moved_document()).unwrap());
     app.on_key(press(Key::Char('x')), 100);
     assert_eq!(app.pending_actions, 0, "a moved record was retired");
     assert!(app.navigator.is_some());
@@ -417,6 +452,23 @@ fn a_moved_record_sends_nothing_and_an_unknown_never_reads_as_success() {
     insert_document(&mut app, json!({"sessions": "broken"}));
     app.on_action(A::OpenSessionManager, 100);
     assert!(app.navigator.as_ref().unwrap().recovery.is_none());
+}
+
+#[test]
+fn moved_ledger_reads_through_the_apps_own_document_key() {
+    let mut app = manager_app(ledger());
+    open_manager(&mut app);
+    select(&mut app, RESERVED);
+    let route = crate::app::recovery_dialog::current_route(&app.view).unwrap();
+    // The ledger moves in one whole document publish, exactly as the watcher
+    // would publish it — never a hand-built doc key that the app cannot see.
+    insert_document(&mut app, serde_json::to_value(moved_document()).unwrap());
+    let moved = crate::app::recovery_dialog::manager_state(&app.view);
+    // The same reservation is now claimed: reconcile-only, not retirable,
+    // and the retirement landed: listed read-only.
+    assert_eq!(moved.recovery_offer(RESERVED), Some(RecoveryOffer::Settle));
+    assert_eq!(moved.recovery_offer(RETIRED), Some(RecoveryOffer::Finished));
+    assert!(moved.route.as_ref() == Some(&route));
 }
 
 #[test]
@@ -673,4 +725,184 @@ fn enter_never_discloses_a_placement_review() {
     assert_eq!(app.pending_actions, 0);
     let whole = screen(&mut app);
     assert!(whole.contains("Placement needs review"), "{whole}");
+}
+
+/// A manager whose `CREATED` attempt is a split whose reviewed anchor `ta` is
+/// live in this view at `pid` with `created_ms`.
+fn splitting_app(pid: u32) -> App {
+    let mut app = manager_app_over(split_document());
+    let mut anchor = crate::sidebar::fixture::term("ta");
+    anchor.created_ms = 700;
+    anchor.pid = Some(pid);
+    app.view.inventory_mut().replace(1, vec![anchor]);
+    app.refresh_projection();
+    app
+}
+
+#[tokio::test]
+async fn a_replaced_anchor_pid_refuses_the_confirm_and_a_fresh_review_discloses_it() {
+    let mut app = splitting_app(100);
+    let mut accepted = operations(&mut app);
+    open_placement_review(&mut app);
+    let reviewed = app
+        .navigator
+        .as_ref()
+        .and_then(|nav| nav.receipt.as_deref())
+        .expect("the review card opened");
+    // The card carries the *created* terminal's own retained facts, and the
+    // split anchor is separate disclosure. The live anchor sits at pid 100,
+    // so an anchor-derived card would show 100 as the created pid: the two
+    // fields are asserted apart, each against its own exact value.
+    assert_eq!(
+        (reviewed.address.as_str(), reviewed.created_ms, reviewed.pid),
+        ("t9", 900, None),
+        "the confirm card keeps the created terminal's retained facts"
+    );
+    assert_eq!(
+        reviewed.anchor.as_ref().map(|anchor| anchor.pid),
+        Some(100),
+        "the card freezes the disclosed anchor separately"
+    );
+    let disclosed = screen(&mut app);
+    assert!(disclosed.contains("Created address t9"), "{disclosed}");
+    assert!(
+        disclosed.contains("Created at 900 ms · pid none"),
+        "{disclosed}"
+    );
+    assert!(
+        disclosed.contains("Split anchor ta · 700 ms · pid 100"),
+        "{disclosed}"
+    );
+    assert!(accepted.try_recv().is_err());
+
+    // The same address and creation time, a different process: exactly what
+    // an address-only check cannot tell apart.
+    let mut replaced = crate::sidebar::fixture::term("ta");
+    replaced.created_ms = 700;
+    replaced.pid = Some(200);
+    app.view.inventory_mut().replace(2, vec![replaced]);
+    app.refresh_projection();
+
+    // `y` carries the anchor that was disclosed, so Core's own proof re-reads
+    // the live incarnation and refuses instead of placing over the replacement.
+    draw_to(&mut app, 100, 30);
+    app.on_key(press(Key::Char('y')), 100);
+    assert_eq!(app.pending_actions, 0, "a replaced anchor was placed");
+    assert!(accepted.try_recv().is_err());
+    // The refused review is closed, never silently re-pointed at the new
+    // incarnation: there is nothing for a second `y` to apply.
+    assert!(
+        app.navigator
+            .as_ref()
+            .is_some_and(|nav| nav.reviewed.is_none() && nav.receipt.is_none())
+    );
+
+    // A fresh review judges the live record against the anchor persisted with
+    // the plan, so the replacement refuses the disclosure as well: there is no
+    // path that adopts the current pid and time.
+    press_row_key(&mut app, 'p');
+    let reopened = screen(&mut app);
+    assert!(
+        reopened.contains("Placement not confirmable"),
+        "no review card is disclosed for the replacement: {reopened}"
+    );
+    assert!(
+        reopened.contains("replaced since review"),
+        "the notice names the replaced incarnation: {reopened}"
+    );
+    assert_eq!(
+        app.pending_actions, 0,
+        "nothing is placed from the replacement"
+    );
+}
+
+#[test]
+fn a_proven_retirement_is_listed_and_its_card_never_implies_a_terminal() {
+    let mut ledger = ledger();
+    ledger[RETIRED] = json!({
+        "core": CORE, "route": Route::Local, "request": RETIRED,
+        "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
+        "note": "cancelled before dispatch",
+    });
+    for id in 0..6 {
+        let id = format!("{id:032x}");
+        ledger[&id] = json!({
+            "core": CORE, "route": Route::Local, "request": id,
+            "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
+        });
+    }
+    let mut app = manager_app(ledger);
+    open_manager(&mut app);
+    // The original id sorts outside the default history but remains searchable.
+    assert!(
+        !listed_offers(&app)
+            .iter()
+            .any(|(request, _)| request == RETIRED)
+    );
+    app.navigator.as_mut().unwrap().query = RETIRED.into();
+    assert_eq!(
+        listed_offers(&app),
+        [(RETIRED.to_owned(), RecoveryOffer::Finished)]
+    );
+    select(&mut app, RETIRED);
+    app.on_key(press(Key::Enter), 100);
+    let whole = screen(&mut app);
+    assert!(whole.contains("retired before dispatch"), "{whole}");
+    assert!(whole.contains("no terminal exists"), "{whole}");
+    // No key on the card can dispatch or retire it again.
+    for key in ['x', 's', 'p', 'y'] {
+        app.on_key(press(Key::Char(key)), 100);
+    }
+    assert_eq!(app.pending_actions, 0);
+    assert!(
+        !whole.contains("Terminal "),
+        "a retirement shows no terminal: {whole}"
+    );
+    assert!(
+        !whole.contains("Confirmed at document version"),
+        "a retirement is not a placement: {whole}"
+    );
+}
+
+#[test]
+fn an_unreadable_ledger_leaves_the_finished_history_unknown_not_empty() {
+    let mut ledger = ledger();
+    ledger[RETIRED] = json!({
+        "core": CORE, "route": Route::Local, "request": RETIRED,
+        "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
+    });
+    let mut app = manager_app(ledger);
+    let route = crate::app::recovery_dialog::current_route(&app.view).unwrap();
+    assert_eq!(
+        crate::app::recovery_dialog::scoped_retired(&app.view, &route)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.request())
+            .collect::<Vec<_>>(),
+        [RETIRED]
+    );
+    // Another route and another core never list this record.
+    ledger[RETIRED_FAR] = json!({
+        "core": "core-other", "route": Route::Local, "request": RETIRED_FAR,
+        "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
+    });
+    let mut app = manager_app(ledger);
+    open_manager(&mut app);
+    assert!(
+        app.navigator
+            .as_ref()
+            .unwrap()
+            .retired
+            .iter()
+            .all(|card| card.request != RETIRED_FAR)
+    );
+    insert_document(&mut app, json!({"sessions": "not a ledger"}));
+    open_manager(&mut app);
+    let navigator = app.navigator.as_ref().unwrap();
+    assert!(
+        navigator.retired_unknown,
+        "an unreadable history is not empty"
+    );
+    let whole = screen(&mut app);
+    assert!(whole.contains("Attempts unavailable"), "{whole}");
 }

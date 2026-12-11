@@ -9,16 +9,15 @@
 use crate::chrome::navigator::{
     CardFit, NavigatorState, NavigatorTarget, ReceiptView, RecoveryOffer,
 };
-use crate::operations::session::{self, Recoverable, Route};
+use crate::operations::session::{self, Finished, Recoverable, Route};
 
 use super::App;
 
 /// How many placed receipts the manager lists under the unresolved rows.
-pub(crate) const RECEIPT_WINDOW: usize = 5;
+const RECEIPT_WINDOW: usize = 5;
 
-/// The scan bound the placed history is read with: the receipts are re-scoped
-/// to this Core and route before the window is taken, so one core's finished
-/// records never crowd out the connected one's.
+/// Read past the displayed window to find placed receipts for this route.
+/// The stored document may contain receipts from previous connections.
 const RECEIPT_SCAN: usize = 64;
 
 /// The exact Core and route the connected view is on. The manager's attempts
@@ -62,6 +61,44 @@ pub(crate) fn scoped_receipts(
     Some(receipts)
 }
 
+/// All retained retirements for exact request search. The Core document size
+/// bounds this set; the default view only displays a short history.
+pub(crate) fn scoped_retired(
+    view: &hc_proto::watch::View,
+    (core, route): &(String, Route),
+) -> Option<Vec<Recoverable>> {
+    session::recent_retirements(view, core, route, usize::MAX).ok()
+}
+
+/// The manager's model over one view: this Core and route's unresolved
+/// attempts, bounded placed receipts and bounded proven retirements. Every
+/// failed read is remembered as unknown coverage, never as an empty list.
+pub(crate) fn manager_state(view: &hc_proto::watch::View) -> NavigatorState {
+    let route = current_route(view).ok();
+    let scoped = route.as_ref().map(|route| scoped_unresolved(view, route));
+    let receipts = route
+        .as_ref()
+        .and_then(|route| scoped_receipts(view, route));
+    // A retirement whose acknowledgement was lost is only visible from the
+    // stored record; a failed read is unknown coverage, never empty.
+    let retired = route.as_ref().and_then(|route| scoped_retired(view, route));
+    NavigatorState {
+        session_manager: true,
+        route,
+        recovery_known: scoped.is_some() && receipts.is_some() && retired.is_some(),
+        recovery: scoped.flatten(),
+        receipts_unknown: receipts.is_none(),
+        receipts: receipts
+            .unwrap_or_default()
+            .iter()
+            .map(ReceiptView::of)
+            .collect(),
+        retired_unknown: retired.is_none(),
+        retired: NavigatorState::retirement_views(&retired.unwrap_or_default()),
+        ..Default::default()
+    }
+}
+
 impl App {
     /// Open the session manager with this Core and route's unresolved attempts
     /// beside its bounded placed history. A failed read is remembered as
@@ -75,26 +112,7 @@ impl App {
         self.navigator = Some(self.session_manager_state());
     }
     fn session_manager_state(&self) -> NavigatorState {
-        let route = current_route(&self.view).ok();
-        let scoped = route
-            .as_ref()
-            .map(|route| scoped_unresolved(&self.view, route));
-        let receipts = route
-            .as_ref()
-            .and_then(|route| scoped_receipts(&self.view, route));
-        NavigatorState {
-            session_manager: true,
-            route,
-            recovery_known: scoped.is_some() && receipts.is_some(),
-            recovery: scoped.flatten(),
-            receipts_unknown: receipts.is_none(),
-            receipts: receipts
-                .unwrap_or_default()
-                .iter()
-                .map(ReceiptView::of)
-                .collect(),
-            ..Default::default()
-        }
+        manager_state(&self.view)
     }
 
     /// Re-read the ledger for any open session manager. A selection survives
@@ -112,6 +130,8 @@ impl App {
         navigator.recovery = fresh.recovery;
         navigator.receipts = fresh.receipts;
         navigator.receipts_unknown = fresh.receipts_unknown;
+        navigator.retired = fresh.retired;
+        navigator.retired_unknown = fresh.retired_unknown;
         let still_listed = matches!(
             selected.as_ref(),
             Some(NavigatorTarget::RecoverSession { request, .. })
@@ -205,10 +225,9 @@ impl App {
                 "The row's p key reviews the stored placement before it is applied",
             ),
             RecoveryOffer::Settle => self.settle_attempt(&route, &request),
-            RecoveryOffer::Finished => self.show_notice(
-                "Finished attempt",
-                "This attempt was never dispatched; it is read-only history",
-            ),
+            // A proven retirement is read-only, but its exact record can be
+            // inspected: that is how a lost acknowledgement is verified.
+            RecoveryOffer::Finished => self.open_finished(&route, &request),
         }
     }
 
@@ -245,17 +264,15 @@ impl App {
                 return;
             }
         };
-        // The backend review only proves the record can still be placed; the
-        // typed record itself is what the card discloses and what a confirm
-        // would apply. It is retained verbatim, never rebuilt later.
-        if let Err(denied) = session::place_stored(&self.view, &attempt) {
-            self.show_notice("Placement not confirmable", &refusal(denied));
-            return;
-        }
+        let anchor = match session::review_stored_placement(&self.view, &attempt) {
+            Ok(anchor) => anchor,
+            Err(denied) => {
+                self.show_notice("Placement not confirmable", &refusal(denied));
+                return;
+            }
+        };
         if let Some(navigator) = self.navigator.as_mut() {
-            navigator.receipt = Some(Box::new(
-                crate::chrome::navigator::ReceiptView::confirm_placement(&attempt),
-            ));
+            navigator.receipt = Some(Box::new(ReceiptView::confirm_placement(&attempt, anchor)));
             navigator.reviewed = Some(Box::new(attempt));
         }
         // A newly disclosed card has not been drawn yet: the previous frame's
@@ -276,9 +293,14 @@ impl App {
                 .receipt
                 .as_deref()
                 .filter(|card| card.confirm_place)?;
-            Some((reviewed.clone(), card.core.clone(), navigator.route.clone()))
+            Some((
+                reviewed.clone(),
+                card.core.clone(),
+                navigator.route.clone(),
+                card.anchor.clone(),
+            ))
         });
-        let Some((reviewed, card_core, route)) = checked else {
+        let Some((reviewed, card_core, route, anchor)) = checked else {
             return;
         };
         // The review was taken on this Core and route; both must be unchanged.
@@ -338,16 +360,14 @@ impl App {
             );
             return;
         }
-        // Only now, against that same reviewed record, is the review retaken
-        // and the CAS submitted.
-        match session::place_stored(&self.view, &reviewed) {
+        // Carry the frozen anchor that was shown, not the current address's
+        // incarnation. A changed anchor needs an entirely new disclosure.
+        match session::place_stored(&self.view, &reviewed, anchor) {
             Ok(action) => {
                 self.navigator = None;
                 self.submit_action(action);
             }
-            Err(denied) => {
-                self.show_notice("Placement not confirmed", &refusal(denied));
-            }
+            Err(denied) => self.refuse_placement(&refusal(denied)),
         }
     }
 
@@ -403,6 +423,45 @@ impl App {
                 entry.core() == core && entry.route() == route && entry.request() == request
             })
             .ok_or_else(|| "That attempt is no longer unresolved here".to_owned())
+    }
+
+    /// Inspect a proven retirement: its exact stored record, read back now,
+    /// shown as a read-only card. It sends nothing, so it can neither retire
+    /// again nor launch, and a record that has since moved is refused.
+    fn open_finished(&mut self, (core, route): &(String, Route), request: &str) {
+        let stored = session::receipt(&self.view, request);
+        let card = match stored {
+            Ok(Some(record))
+                if record.core() == core
+                    && record.route() == route
+                    && Finished::of(&record) == Some(Finished::NotDispatched) =>
+            {
+                ReceiptView::of(&record)
+            }
+            Ok(Some(_)) => {
+                self.show_notice(
+                    "Finished attempt changed",
+                    "That attempt is no longer a proven retirement; reopen Sessions",
+                );
+                return;
+            }
+            Ok(None) => {
+                self.show_notice(
+                    "Finished attempt unavailable",
+                    "That attempt is no longer stored on this core",
+                );
+                return;
+            }
+            Err(reason) => {
+                self.show_notice("Attempt unavailable", &reason);
+                return;
+            }
+        };
+        if let Some(navigator) = self.navigator.as_mut() {
+            navigator.receipt = Some(Box::new(card));
+            navigator.reviewed = None;
+        }
+        self.navigator_hits.card = None;
     }
 
     fn open_receipt(&mut self, request: &str) {

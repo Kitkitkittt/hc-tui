@@ -49,9 +49,14 @@ pub(super) fn placement_of(
         Change::Split {
             target, vertical, ..
         } => {
+            // The exact reviewed identity is the request's own frozen anchor,
+            // sampled from the live watch before this plan is derived; it is
+            // persisted with the plan so recovery compares against it rather
+            // than an address read later.
             placement.split = Some(SplitPlacement {
                 target: target.clone(),
                 vertical: *vertical,
+                anchor: request.split_anchor.clone(),
             });
         }
         Change::NewTab { name, .. } => {
@@ -64,6 +69,25 @@ pub(super) fn placement_of(
         _ => return Err("Invalid session placement".into()),
     }
     Ok(placement)
+}
+
+/// Review and reservation stage exactly the edit placement will make. In
+/// particular, a saved tree cannot acquire a missing leaf from the fallback.
+pub(super) fn validate_placement(
+    request: &SessionRequest,
+    placement: &Placement,
+    document: &crate::structure::Document,
+) -> Result<(), String> {
+    let mut probe = document.clone();
+    super::guarded_layout::apply(
+        &mut probe,
+        placement,
+        "pending-created-terminal",
+        Some((
+            &request.creation.edit.fallback,
+            &request.creation.edit.incarnations,
+        )),
+    )
 }
 
 /// The typed answer of a reservation, a claim, a cancellation or a lost run.
@@ -200,7 +224,7 @@ pub(super) async fn reserve(
         if (tab, space) != (placement.tab.clone(), placement.space.clone()) {
             return Err("The reviewed placement is no longer canonical; review again".into());
         }
-        super::rpc::validate_creation(&request.creation, document)?;
+        validate_placement(request, &placement, document)?;
         // A slot already reserved by another unresolved attempt refuses the
         // new reservation before anything is sent: distinct consent authorizes
         // a separate launch, never overwriting a slot another attempt could

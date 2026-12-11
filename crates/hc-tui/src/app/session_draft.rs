@@ -6,6 +6,12 @@
 //! unresolved ids are therefore exactly the ones the operator must confirm;
 //! final `y` submits that same review and never regenerates it or widens the
 //! consent it recorded.
+//!
+//! A long distinct list is paged, never truncated. The card records the ids
+//! it actually drew, so confirmation appears only after every id was shown
+//! in full, and a meaningful change (Core generation, target, anchor or live
+//! id set) or a resize that changes a page's ids clears what was shown and
+//! refuses a stale `y`.
 use crossterm::event::KeyCode;
 
 use crate::{
@@ -162,11 +168,40 @@ pub(super) struct SessionDraft {
 /// own, so the card shows exactly the set final `y` submits; a moved target,
 /// anchor or live id set reopens with nothing sent, and no second review is
 /// ever generated.
+///
+/// A long distinct list is paged rather than truncated. Consent is held only
+/// when the page on screen is the one just drawn in full and every page of
+/// ids this review carries was drawn under the reviewed facts; a meaningful
+/// change (target, anchor, live set, a new watch generation) or a resize
+/// that changes a page's ids drops what was shown.
 pub(super) struct SessionReview {
     pub target: CoreTarget,
     pub anchor: Option<PlacementAnchor>,
     placement: Placement,
     reviewed: Review,
+    /// What the card has actually put in front of the operator. A draw holds
+    /// `&self`, so this drawing state lives behind a `RefCell`; only this
+    /// card's own confirmation reads it.
+    card: std::cell::RefCell<CardDrawing>,
+}
+
+/// The paged distinct list's drawing and consent state.
+#[derive(Default)]
+struct CardDrawing {
+    page: usize,
+    /// The card's text-body geometry (`width`, `height`) the page size was
+    /// measured for; any other geometry starts over.
+    geometry: (u16, u16),
+    /// How many ids each page shows under `geometry`.
+    capacity: usize,
+    /// The id range the card drew last: it confirms only while that is still
+    /// the page on screen.
+    drawn: Option<(usize, usize)>,
+    /// Every page drawn in full under `facts`, one flag per page: no id list
+    /// is copied per paint.
+    seen: Vec<bool>,
+    /// The reviewed facts the drawn pages hold for.
+    facts: Option<ReviewFacts>,
 }
 
 impl SessionReview {
@@ -190,6 +225,7 @@ impl SessionReview {
             anchor,
             placement,
             reviewed,
+            card: Default::default(),
         })
     }
 
@@ -227,6 +263,128 @@ impl SessionReview {
     /// unresolved id is the ordinary empty-set confirmation.
     pub fn distinct(&self) -> bool {
         !self.ids().is_empty()
+    }
+
+    /// `(this page, page count)`, both 1-based.
+    pub fn page_summary(&self) -> (usize, usize) {
+        let card = self.card.borrow();
+        (card.page + 1, self.pages(&card, self.ids().len()))
+    }
+
+    /// The id range this page shows, and whether there is more than one page.
+    pub fn page_bounds(&self) -> (usize, usize, bool) {
+        let card = self.card.borrow();
+        let (start, end) = self.bounds(&card, self.ids().len());
+        (start, end, self.pages(&card, self.ids().len()) > 1)
+    }
+
+    /// Turn one page. Seen pages survive: paging to read the rest of a long
+    /// list never revokes a page already drawn, and confirmation still waits
+    /// for every one of them. Turning drops the drawn range, so a `y` before
+    /// this page is drawn again can never use the previous page's control.
+    pub fn turn_page(&self, forward: bool) -> bool {
+        let mut card = self.card.borrow_mut();
+        let pages = self.pages(&card, self.ids().len());
+        if pages <= 1 {
+            return false;
+        }
+        card.page = if forward {
+            (card.page + 1) % pages
+        } else {
+            (card.page + pages - 1) % pages
+        };
+        card.drawn = None;
+        true
+    }
+
+    /// Prepare a draw for the card's `geometry`. A different size, or any
+    /// change of the reviewed facts (unreadable ones included), starts over
+    /// at the first page with nothing drawn and measures the page size anew;
+    /// the same size keeps the pages already shown.
+    pub fn prepare(&self, app: &App, geometry: (u16, u16), fit: usize) {
+        let mut card = self.card.borrow_mut();
+        // Never believe facts this draw cannot read: that is a change too.
+        let facts = ReviewFacts::of(self, app);
+        let moved = facts.is_none() || card.facts != facts;
+        card.facts = facts;
+        let ids = self.ids().len();
+        let capacity = fit.max(1).min(ids.max(1));
+        if moved || card.geometry != geometry || card.capacity != capacity {
+            card.geometry = geometry;
+            card.capacity = capacity;
+            card.page = 0;
+            card.drawn = None;
+            card.seen = vec![false; self.pages(&card, ids)];
+        } else if card.page >= self.pages(&card, ids) {
+            card.page = 0;
+            card.drawn = None;
+        }
+    }
+
+    /// Record what the draw put in front of the operator. `full` means the
+    /// page's whole id range was drawn in full; a page drawn partly, or not
+    /// at all, earns nothing and drops the drawn range.
+    pub fn mark_drawn(&self, full: bool) {
+        let mut card = self.card.borrow_mut();
+        if !full || card.facts.is_none() {
+            card.drawn = None;
+            card.seen.fill(false);
+            return;
+        }
+        let ids = self.ids().len();
+        let page = card.page;
+        if page >= card.seen.len() {
+            card.seen.resize(page + 1, false);
+        }
+        card.seen[page] = true;
+        card.drawn = Some(self.bounds(&card, ids));
+    }
+
+    /// The confirmation this drawn card actually offers, or `None` when it
+    /// must refuse: the page on screen must be the one drawn, and a distinct
+    /// launch confirms only once every id of this review was drawn under the
+    /// reviewed facts.
+    pub fn primary(&self) -> Option<&'static str> {
+        if self.ids().is_empty() {
+            return Some("y create");
+        }
+        let card = self.card.borrow();
+        let (start, end) = self.bounds(&card, self.ids().len());
+        let current = card.drawn == Some((start, end));
+        (current && self.all_seen(&card)).then_some("y create distinct")
+    }
+
+    /// Whether final `y` may submit: the drawn consent still holds for the
+    /// live facts, the page on screen is the one drawn, and every id was
+    /// actually shown. It never re-borrows the card while checking.
+    pub fn confirm_allowed(&self, app: &App) -> bool {
+        let facts = ReviewFacts::of(self, app);
+        {
+            let card = self.card.borrow();
+            if facts.is_none() || card.facts != facts {
+                return false;
+            }
+            let range = self.bounds(&card, self.ids().len());
+            if card.drawn != Some(range) || !self.all_seen(&card) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn all_seen(&self, card: &CardDrawing) -> bool {
+        let pages = self.pages(card, self.ids().len());
+        card.seen.len() >= pages && card.seen[..pages].iter().all(|drawn| *drawn)
+    }
+
+    fn pages(&self, card: &CardDrawing, ids: usize) -> usize {
+        ids.div_ceil(card.capacity.max(1)).max(1)
+    }
+
+    fn bounds(&self, card: &CardDrawing, ids: usize) -> (usize, usize) {
+        let capacity = card.capacity.max(1);
+        let start = (card.page * capacity).min(ids);
+        (start, (start + capacity).min(ids))
     }
 
     /// Revalidate the reviewed facts against this watch/Core, and fail closed
@@ -267,6 +425,32 @@ impl SessionReview {
     /// Decline: nothing is written, sent or launched.
     pub fn reviewed_cancel(self) {
         self.reviewed.cancel();
+    }
+}
+
+/// The reviewed facts a card's drawn pages hold for: a new watch generation
+/// is a new Core, and a different connected target, anchor or live id set is
+/// no longer what the operator was shown.
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewFacts {
+    generation: u64,
+    target: Option<CoreTarget>,
+    anchor: Option<PlacementAnchor>,
+    live: Vec<String>,
+}
+
+impl ReviewFacts {
+    fn of(review: &SessionReview, app: &App) -> Option<Self> {
+        let anchor = match &review.anchor {
+            Some(_) => Some(PlacementAnchor::current(app)?),
+            None => None,
+        };
+        Some(Self {
+            generation: app.view.generation,
+            target: app.connected_core_target(&review.target.endpoint),
+            anchor,
+            live: review.live_ids(app)?,
+        })
     }
 }
 
@@ -461,6 +645,7 @@ fn session_request(request: String, target: &CoreTarget, creation: Creation) -> 
         application: Application::Shell,
         cwd: creation.params.cwd.clone().unwrap_or_default(),
         creation,
+        split_anchor: None,
     }
 }
 

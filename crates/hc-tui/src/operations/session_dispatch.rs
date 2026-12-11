@@ -61,8 +61,14 @@ pub(super) async fn run(
     }
     // The reviewed placement is carried from review, never re-derived from a
     // later live read. The reservation is what proves it against the document.
-    if placement.split.is_none() && placement.new_tab.is_none() {
-        return Err("Invalid session placement".into());
+    match (&placement.split, &placement.new_tab, &request.split_anchor) {
+        (None, Some(_), None) => {}
+        (Some(split), None, Some(anchor))
+            if split.target == anchor.address
+                && request.creation.edit.incarnations.get(&split.target)
+                    == Some(&anchor.created_ms)
+                && super::session::PlacementProof::live_anchor(anchor) => {}
+        _ => return Err("The reviewed placement has no matching target identity".into()),
     }
     // The label scan must observe absence before anything is reserved: an
     // exact live record is reported, and any failed or ambiguous scan (a
@@ -250,7 +256,14 @@ pub(super) async fn run(
         &request.creation.edit.fallback,
         &request.creation.edit.incarnations,
     ));
-    let result = super::session_place::place(client, identity, &facts, fallback).await?;
+    let result = super::session_place::place(
+        client,
+        identity,
+        &facts,
+        fallback,
+        request.split_anchor.as_ref(),
+    )
+    .await?;
     // A placement answer that is not ready/unplaced is its own final verdict
     // (a refusal, a foreign receipt, a lost write) with its own identity.
     let status = match &result.status {

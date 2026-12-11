@@ -1,72 +1,58 @@
 //! Workspace layout profiles on a real core: the documented opt-in keys, the
-//! picker and the cycle actions writing the saved preference, the canonical
-//! tree kept underneath, exact focus, and the saved preference coming back
-//! through the relaunched client.
+//! picker and the cycle action each saving one per-workspace preference
+//! through the versioned document, the canonical manual tree kept underneath,
+//! the drawn projection across one-, two- and three-pane tabs in two
+//! workspaces, workspace isolation, and the preference plus focus surviving an
+//! ordinary detach and relaunch.
 //!
 //! Opted in through the scratch XDG config (`herdr/config.toml`), exactly as
-//! `docs/keys.md` documents: `layout_profile_picker = "prefix+f6"`,
-//! `previous_layout_profile = "alt+["`, `next_layout_profile = "alt+]"`.
-//! None is a built-in binding, so the ordinary smoke never opens a picker.
+//! `docs/keys.md` documents it: `layout_profile_picker = "prefix+f6"`,
+//! `previous_layout_profile = "alt+["`, `next_layout_profile = "alt+]"`, and
+//! `next_workspace = "prefix+f8"`. The first three are unbound by default, and
+//! the hop's own default is overridden here.
 //!
-//! **Seeded, not created in the TUI.** Managed shells cannot take an
-//! interactive attach, and the manager's reviewed split creation is not this
-//! test's subject, so every pane is a real `terminal.run` program under
-//! isolated scratch labels, and the owned `hc-tui` document is written once,
-//! explicitly, through a versioned `doc.set`: one workspace, two tabs in its
-//! order, a saved manual split inside each tab. The document is deliberately
-//! not activating (`focus` and `active` stay empty), exactly as integrated
-//! placement leaves them; the test depends on no managed creation,
-//! retargeting or focus the TUI has to invent.
+//! **Seeded, not created in the TUI.** Every pane is a real `terminal.run`
+//! shell, labelled with its own `herdr.space`/`herdr.tab` pair. Each shell
+//! prints one short marker of its own and then stays for typed input. The
+//! owned document is written once through a versioned `doc.set`: two
+//! workspaces in a deliberate order, each with a one-, a two- and a
+//! three-pane tab in that order, and a manual split inside every multi-pane
+//! tab whose ratios are not the balanced ones. The initial focus is seeded.
 //!
-//! **What is evidence here, and on which surface.**
-//! - Saved preference: the owned document's `profiles` entry for the seeded
-//!   workspace, under the `project::layout_key` the app writes. Classic is
-//!   the *absence* of that entry, so picking Classic is asserted as removal.
-//! - Cycle actions: `alt+]` and `alt+[` move the stored preference one step
-//!   in `LayoutProfile::ALL` and write it; the picker's `*` mark then reopens
-//!   on it.
-//! - Preference read-back through the client: after relaunch the picker is
-//!   checked for its selected row (`>`), saved mark (`*`) and the spacegram.
-//!   Minimal's single-pane preview then identifies the active pane without
-//!   changing the saved profile.
-//! - Canonical tree: unchanged byte for byte across every swap, with the
-//!   seeded tab order intact. A named profile is derived at read time and
-//!   never rewrites geometry or membership.
-//! - Geometry, on the derived surface: at one, two and all identities, every
-//!   named profile draws exactly one rectangle per identity it shows, invents
-//!   none, and never overlaps two. Minimal draws only the focused identity.
-//! - Focus: `prefix+tab` focuses the stored member's successor — the one
-//!   oracle that does not depend on how many lanes the post-chrome surface
-//!   can hold (at `COLS = 120` a Grid lane is narrower than
-//!   `LayoutProfile::MIN_TILE_WIDTH`, so a directional move is not a valid
-//!   oracle). The document then holds exactly that terminal, and the
-//!   relaunch starts on it again — not on the first member of every tab.
-//! - Publication: a profile write publishes neither `focus` nor `active`;
-//!   only the deliberate focus key does, once, and nothing rewrites it after.
-//! - Stock reattach: synthetic input before and after relaunch reaches the
-//!   same unmanaged shell. This does not prove guarded managed resume:
-//!   Core has no expected-incarnation field on `terminal.attach`.
-//! - Detach: the parent fixture's one `detach` helper (child modules see its
-//!   private items), clean exit and restored modes, shells left live and
-//!   unreplaced.
+//! **What is evidence here.** A shell's own marker (`WP-…`) is the only
+//! visibility oracle: each shell prints one distinct short marker and the
+//! drawn set is compared exactly with the seeded addresses from the
+//! `terminal.run` replies. The sidebar width is pinned in config (26, folded
+//! to 4 by `prefix+b`), so the one-, two- and three-pane claims are made at a
+//! deterministic surface. The fixture draws one-, two- and three-pane tabs
+//! in every profile, with a narrow Grid collapse before folding the sidebar.
+//! It also checks transient Zoom and workspace isolation. A profile change
+//! preserves the rest of the document. Navigation preserves canonical roots,
+//! tab order, and profiles, and settles each focus key by a fresh revision
+//! and exact address. The workspace return leg restores its tab and focus.
+//! After detach, the document and terminal incarnations stay unchanged.
+//! A line from before detach is still visible, and one typed probe on the
+//! same address confirms the restored client can send input.
 
 use super::*;
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use hc_proto::doc::{DocGetParams, DocSetParams};
 use hc_proto::method;
-use hc_tui::layout::{LayoutProfile, preview};
+use hc_tui::layout::LayoutProfile;
 use hc_tui::structure::{Document, TabLayout, Tree};
-use ratatui::layout::Rect;
 
 /// The documented opt-in bindings, written under the fixture's own XDG root.
-const CONFIG: &str = "[keys]\n\
+const CONFIG: &str = "[ui]\n\
+transient_zoom = true\n\
+sidebar_width = 26\n\
+[keys]\n\
 layout_profile_picker = \"prefix+f6\"\n\
 previous_layout_profile = \"alt+[\"\n\
-next_layout_profile = \"alt+]\"\n";
-/// The picker's title and the four rows exactly as the picker draws them.
+next_layout_profile = \"alt+]\"\n\
+next_workspace = \"prefix+f8\"\n";
+/// The picker's title and its four drawn rows.
 const PICKER: &str = "Workspace layout";
 const PROFILE_ROWS: [(&str, LayoutProfile); 4] = [
     ("Classic  ·  manual splits", LayoutProfile::Classic),
@@ -74,164 +60,266 @@ const PROFILE_ROWS: [(&str, LayoutProfile); 4] = [
     ("Grid     ·  equal tiles", LayoutProfile::Grid),
     ("Dwindle  ·  primary and companions", LayoutProfile::Dwindle),
 ];
-/// `prefix+f6` opens the picker (`\x1b[17~` is F6 in the legacy encoding).
-const OPEN_PICKER: &[u8] = b"\x02\x1b[17~";
-/// The documented Alt chords as CSI-u; ESC+[ and ESC+] introduce control sequences.
+/// The documented Alt chords as kitty CSI-u (the encoding the committed
+/// fixture already used): ESC+[ and ESC+] introduce control sequences, so
+/// `alt+[` starts a sequence and needs CSI 91;3u.
 const NEXT: &[u8] = b"\x1b[93;3u";
 const PREVIOUS: &[u8] = b"\x1b[91;3u";
-/// `prefix+tab`: cycle to the next pane in stored member order. The default
-/// binding, and the one focus oracle that does not depend on how many lanes
-/// the post-chrome surface can hold.
+/// `prefix+f6` opens the picker (`\x1b[17~` is F6 in the legacy encoding).
+const OPEN_PICKER: &[u8] = b"\x02\x1b[17~";
+/// `prefix+f8` (`\x1b[19~`) hops to the next workspace.
+const NEXT_WORKSPACE: &[u8] = b"\x02\x1b[19~";
+/// `prefix+b` folds the stock sidebar to its 4-column strip.
+const SIDEBAR: &[u8] = b"\x02b";
+/// `prefix+tab` cycles to the next pane in stored member order.
 const CYCLE_NEXT: &[u8] = b"\x02\x09";
+/// `prefix+z` toggles the transient zoom overlay.
+const ZOOM: &[u8] = b"\x02z";
 /// The doc name the app's owned layout lives under.
 const LAYOUT_DOC: &str = "hc-tui";
-/// `herdr.space` groups every seeded terminal into one workspace; `herdr.tab`
-/// splits them into the two tabs the canonical document describes.
-const SPACE_LABEL: &str = "workspace-profiles";
-const TAB_LABELS: [&str; 2] = ["profile-one", "profile-two"];
-/// A fixed canonical area for the derived geometry: a generous pane surface,
-/// so `preview`'s own layout is what is measured.
-const CANONICAL: Rect = Rect {
-    x: 0,
-    y: 1,
-    width: COLS - 32,
-    height: ROWS - 3,
-};
+/// Two seeded workspaces; each holds a one-, a two- and a three-pane tab in
+/// this explicit order, each member with its own short marker.
+const SPACES: [(&str, [&str; 6]); 2] = [
+    ("wp-alpha", ["A1", "A2", "A3", "A4", "A5", "A6"]),
+    ("wp-beta", ["B1", "B2", "B3", "B4", "B5", "B6"]),
+];
+const TABS: [(&str, usize); 3] = [("one", 1), ("two", 2), ("three", 3)];
 
-/// The machine-scoped document key the app writes `raw` under:
-/// `project::layout_key(None, raw)` spells `"{machine.len()}:{machine}/{id}"`,
-/// and the local machine's name is empty, so every local key is `0:/{raw}`.
+/// A seeded workspace in its position in the document's order; the stock
+/// `prefix+1..9` numbers its tabs.
+struct Space {
+    /// The document key the app stores the preference under.
+    key: String,
+    /// Per-tab `(tab key, members, canonical tree, markers)`: one-, two- and
+    /// three-pane in this order.
+    layouts: Vec<(String, Vec<String>, Tree, Vec<String>)>,
+}
+
+impl Space {
+    fn members(&self, tab: usize) -> &[String] {
+        &self.layouts[tab - 1].1
+    }
+
+    fn markers(&self, tab: usize) -> &[String] {
+        &self.layouts[tab - 1].3
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        self.layouts.iter().map(|(tab, ..)| tab.clone()).collect()
+    }
+}
+
+/// `0:/{raw}`, the machine-scoped key `project::layout_key` writes.
 fn key(raw: &str) -> String {
     format!("0:/{raw}")
 }
-/// Read-pump cadence between bounded document reads in this module.
-const POLL: Duration = Duration::from_millis(40);
 
-/// The workspace's raw identity, spelled as `project::space_of` spells a
-/// labeled space: `space:{len}:{label}`.
-fn space_id() -> String {
-    format!("space:{}:{SPACE_LABEL}", SPACE_LABEL.len())
+/// Seed one workspace: six shells in its three tabs, each labelled into that
+/// exact workspace tab, each printing one distinct short marker of its own
+/// (tab one-pane, tab two-pane, tab three-pane) and then staying for input.
+async fn seed_space(
+    scratch: &ScratchCore,
+    client: &Client,
+    space: &str,
+    markers: [&str; 6],
+) -> Space {
+    let space_id = format!("space:{}:{space}", space.len());
+    let short = space.replace("wp-", "");
+    let mut layouts = Vec::new();
+    let mut slot = 0;
+    for (base, count) in TABS {
+        let name = format!("{short}-{base}");
+        let tab = format!("{space_id}/tab:{}:{name}", name.len());
+        let mut members = Vec::new();
+        let mut own = Vec::new();
+        for pane in 0..count {
+            let marker = markers[slot];
+            slot += 1;
+            let argv = vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '\nWP-%s\n' '{marker}'; exec sh"),
+            ];
+            let address = client
+                .terminal_run(RunParams {
+                    argv,
+                    name: Some(format!("{space}-{base}-{pane}")),
+                    cwd: Some(scratch.work.to_string_lossy().into_owned()),
+                    labels: BTreeMap::from([
+                        ("herdr.space".into(), space.into()),
+                        ("herdr.tab".into(), name.clone()),
+                    ]),
+                    ..RunParams::default()
+                })
+                .await
+                .unwrap_or_else(|e| panic!("terminal.run {space} {name}: {e}"))
+                .terminal
+                .address;
+            members.push(address);
+            own.push(marker.to_owned());
+        }
+        // A manual split, not the balanced one: the first pane keeps 55% of
+        // the width; with a third member the rest stacks at 35% of the height.
+        let tree = match members.as_slice() {
+            [only] => Tree::pane(only.clone()),
+            [first, second] => Tree::split(
+                Tree::pane(first.clone()),
+                Tree::pane(second.clone()),
+                false,
+                0.55,
+            ),
+            [first, rest @ ..] => Tree::split(
+                Tree::pane(first.clone()),
+                rest.iter()
+                    .cloned()
+                    .map(Tree::pane)
+                    .reduce(|a, b| Tree::split(a, b, true, 0.5))
+                    .expect("a remaining member"),
+                false,
+                0.35,
+            ),
+            [] => unreachable!("every seeded tab has a member"),
+        };
+        layouts.push((tab, members, tree, own));
+    }
+    Space {
+        key: key(&space_id),
+        layouts,
+    }
 }
 
-/// The raw tab identity of `label` inside `space`: `{space}/tab:{len}:{label}`
-/// (`project::tab_key_of`).
-fn tab_id(space: &str, label: &str) -> String {
-    format!("{space}/tab:{}:{label}", label.len())
+/// The explicit document: every seeded tab, in the seeded tab order.
+fn document(spaces: &[Space]) -> Document {
+    let mut document = Document::default();
+    for space in spaces {
+        for (tab, members, tree, _) in &space.layouts {
+            document.tabs.insert(
+                key(tab),
+                TabLayout {
+                    root: Some(tree.clone()),
+                    focused: members.first().cloned(),
+                    ..TabLayout::default()
+                },
+            );
+        }
+        document.order.insert(space.key.clone(), space.tabs());
+    }
+    document
 }
 
-/// `$XDG_CONFIG_HOME/herdr/config.toml` under the fixture's own root.
-fn write_opt_in(scratch: &ScratchCore) {
-    let dir = scratch.root.join("config/herdr");
-    fs::create_dir_all(&dir).expect("create scratch herdr config dir");
-    fs::write(dir.join("config.toml"), CONFIG).expect("write scratch herdr config");
-    assert!(
-        dir.join("config.toml").is_file(),
-        "the opt-in config was not written where hc-tui reads it"
-    );
+/// The seeded shells' markers currently drawn, as a set (`WP-` included).
+fn drawn(vt: &Vt, all: &[String]) -> Vec<String> {
+    let text = screen(vt);
+    all.iter()
+        .filter(|marker| text.contains(&format!("WP-{marker}")))
+        .cloned()
+        .collect()
 }
 
-/// Start `name` tagged into `tab` of the one seeded workspace: a shell that
-/// stays until teardown.
-async fn seed(scratch: &ScratchCore, client: &Client, name: &str, tab: usize) {
-    client
-        .terminal_run(RunParams {
-            argv: vec!["sh".into()],
-            name: Some(name.to_owned()),
-            cwd: Some(scratch.work.to_string_lossy().into_owned()),
-            labels: BTreeMap::from([
-                ("herdr.space".into(), SPACE_LABEL.into()),
-                ("herdr.tab".into(), TAB_LABELS[tab].into()),
-            ]),
-            ..RunParams::default()
-        })
-        .await
-        .unwrap_or_else(|e| panic!("terminal.run {name}: {e}"));
+/// Pump until exactly `wanted` is on screen and nothing else of the seeded
+/// set is; each wanted marker is drawn once.
+async fn tokens(tui: &Tui, vt: &mut Vt, all: &[String], wanted: &[String], what: &str) {
+    let mut want = wanted.to_vec();
+    want.sort();
+    until_screen(
+        tui,
+        vt,
+        |v| {
+            let mut shown = drawn(v, all);
+            shown.sort();
+            shown == want
+                && want
+                    .iter()
+                    .all(|marker| screen(v).matches(&format!("WP-{marker}")).count() == 1)
+        },
+        what,
+    )
+    .await;
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SeededPane {
-    address: String,
-    created_ms: u64,
-    pid: u32,
-}
-
-/// Include finished records so a launch followed by exit cannot escape detection.
-async fn seeded(client: &Client) -> BTreeMap<String, Vec<SeededPane>> {
-    let mut by_tab: BTreeMap<String, Vec<SeededPane>> = BTreeMap::new();
-    for terminal in client
-        .terminal_list(ListParams {
-            all: true,
-            ..Default::default()
-        })
-        .await
-        .expect("terminal.list")
-        .terminals
-    {
-        assert_eq!(terminal.state, "live");
-        assert_eq!(
-            terminal.labels.get("herdr.space").map(String::as_str),
-            Some(SPACE_LABEL)
+/// A fresh focus publication for a navigation step: the document's
+/// `focus_revision` must advance past `base` and land on one of `allowed`,
+/// the members the step may legitimately pick. Returns the settled document.
+async fn focus_barrier(
+    tui: &Tui,
+    vt: &mut Vt,
+    client: &Client,
+    base: u64,
+    allowed: &[String],
+) -> Document {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        tui.pump(vt);
+        let now = layout_document(client).await;
+        if now.focus_revision > base && now.focus.as_ref().is_some_and(|id| allowed.contains(id)) {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no fresh focus on a member of the arriving tab: {now:?}"
         );
-        let tab = &terminal.labels["herdr.tab"];
-        by_tab.entry(tab.clone()).or_default().push(SeededPane {
-            address: terminal.address,
-            created_ms: terminal.created_ms,
-            pid: terminal.pid.expect("live fixture shell has a pid"),
-        });
+        idle().await;
     }
-    for panes in by_tab.values_mut() {
-        panes.sort();
-    }
-    by_tab
 }
 
-/// The owned layout document as Core holds it now — read through the core,
-/// never from the TUI's cached copy.
-async fn layout_document(client: &Client) -> Document {
-    let stored = client
-        .doc_get(DocGetParams {
-            name: LAYOUT_DOC.into(),
-            on: None,
-        })
-        .await
-        .expect("doc.get hc-tui");
-    Document::decode(stored.value).expect("the owned layout document decodes")
+/// Select a tab through the stock numbered key and wait for the published
+/// focus, then verify the exact markers on a surface wide enough for tiles.
+async fn tab(
+    tui: &Tui,
+    vt: &mut Vt,
+    client: &Client,
+    all: &[String],
+    space: &Space,
+    tab: usize,
+) -> Document {
+    let before = layout_document(client).await;
+    let after = if before
+        .focus
+        .as_ref()
+        .is_some_and(|id| space.members(tab).contains(id))
+    {
+        before
+    } else {
+        tui.type_keys(format!("\x02{tab}").as_bytes());
+        focus_barrier(tui, vt, client, before.focus_revision, space.members(tab)).await
+    };
+    assert_eq!(
+        after.active.get(&space.key),
+        Some(&key(&space.tabs()[tab - 1]))
+    );
+    let focus = after
+        .focus
+        .as_deref()
+        .expect("the tab has published its focus");
+    let single = [marker_of(space, tab, focus)];
+    let wanted = if after.profiles.get(&space.key) == Some(&LayoutProfile::Minimal) {
+        single.as_slice()
+    } else {
+        space.markers(tab)
+    };
+    tokens(tui, vt, all, wanted, "the tab switch").await;
+    after
 }
 
-/// A versioned `doc.set` of the owned layout.
-async fn write_layout(client: &Client, document: &Document) {
-    let version = client
-        .doc_get(DocGetParams {
-            name: LAYOUT_DOC.into(),
-            on: None,
-        })
-        .await
-        .expect("doc.get hc-tui")
-        .version;
-    client
-        .doc_set(DocSetParams {
-            name: LAYOUT_DOC.into(),
-            on: None,
-            value: serde_json::to_value(document).expect("the layout document serializes"),
-            version,
-        })
-        .await
-        .expect("doc.set hc-tui");
+/// Open the picker and read its saved mark: `*` on exactly one row, the one
+/// the client believes is saved.
+async fn marked(tui: &Tui, vt: &mut Vt, saved: LayoutProfile) {
+    tui.type_keys(OPEN_PICKER);
+    until_screen(
+        tui,
+        vt,
+        |v| {
+            let text = screen(v);
+            text.contains(PICKER)
+                && PROFILE_ROWS.iter().all(|(label, _)| text.contains(label))
+                && text.contains(&format!("* {}", row(saved)))
+        },
+        "the picker marked on the saved profile",
+    )
+    .await;
 }
 
-/// The saved preference for `space`, keyed exactly as the app keys it.
-fn saved_profile(document: &Document, space: &str) -> Option<LayoutProfile> {
-    document.profiles.get(space).copied()
-}
-
-/// Two rectangles share more than an edge — exact on integers.
-fn overlaps(a: Rect, b: Rect) -> bool {
-    let (ax2, ay2) = (a.x + a.width, a.y + a.height);
-    let (bx2, by2) = (b.x + b.width, b.y + b.height);
-    a.x < bx2 && b.x < ax2 && a.y < by2 && b.y < ay2
-}
-
-/// The drawn row text of `profile` in the picker's own label list.
+/// The picker's drawn label for `profile`.
 fn row(profile: LayoutProfile) -> &'static str {
     PROFILE_ROWS
         .iter()
@@ -240,162 +328,140 @@ fn row(profile: LayoutProfile) -> &'static str {
         .expect("every profile has a drawn row")
 }
 
-/// Open the picker with `prefix+f6` and wait until its title, all four rows
-/// and the saved-profile mark `*` have drawn: the mark proves the picker
-/// opened on the preference the client's projection now holds.
-async fn open_picker(tui: &Tui, vt: &mut Vt, saved: LayoutProfile) {
-    tui.type_keys(OPEN_PICKER);
-    let marked = format!("* {}", row(saved));
-    until_screen(
-        tui,
-        vt,
-        |v| {
-            let s = screen(v);
-            s.contains(PICKER)
-                && PROFILE_ROWS.iter().all(|(label, _)| s.contains(*label))
-                && s.contains(&marked)
-        },
-        "layout picker marked on the saved profile",
-    )
-    .await;
-}
-
-/// The row the picker draws the cursor on: `{cursor}{mark} {label}`, where
-/// the cursor is `>` or a space and the mark `*` or a space.
-fn cursor_row(screen: &str, profile: LayoutProfile) -> bool {
-    screen.contains(&format!(">* {}", row(profile)))
-        || screen.contains(&format!(">  {}", row(profile)))
-}
-
-/// The signed distance in `LayoutProfile::ALL` between two profiles' rows.
-fn steps(from: LayoutProfile, to: LayoutProfile) -> isize {
+/// How many rows separate `from` and `to` in the drawn list order.
+fn steps(from: LayoutProfile, to: LayoutProfile) -> usize {
     let at = |profile: LayoutProfile| {
-        PROFILE_ROWS
+        LayoutProfile::ALL
             .iter()
-            .position(|(_, candidate)| *candidate == profile)
-            .expect("every profile has a drawn row")
+            .position(|candidate| *candidate == profile)
+            .expect("a listed profile")
     };
-    at(to) as isize - at(from) as isize
+    (at(from) + LayoutProfile::ALL.len() - at(to)) % LayoutProfile::ALL.len()
 }
 
-/// Choose `wanted` in the open picker and apply it with one Enter: the steps
-/// are the signed distance in the drawn list order, the cursor is confirmed
-/// on the chosen row, and the picker is confirmed closed after the Enter.
-async fn choose(tui: &Tui, vt: &mut Vt, from: LayoutProfile, wanted: LayoutProfile) {
-    let distance = steps(from, wanted);
-    let key: &[u8] = if distance > 0 { b"j" } else { b"k" };
-    if distance != 0 {
-        for _ in 0..distance.unsigned_abs() {
-            tui.type_keys(key);
-        }
-        until_screen(
-            tui,
-            vt,
-            |v| cursor_row(&screen(v), wanted),
-            "the picker cursor on the chosen profile",
-        )
-        .await;
+/// Choose `to` in an already open picker that was opened on `from`, one key
+/// per row, and confirm with Enter.
+async fn choose(tui: &Tui, vt: &mut Vt, from: LayoutProfile, to: LayoutProfile) {
+    for _ in 0..steps(from, to) {
+        tui.type_keys(b"k");
     }
     tui.type_keys(b"\r");
     until_screen(
         tui,
         vt,
         |v| !screen(v).contains(PICKER),
-        "the picker closing on apply",
+        "the picker closing",
     )
     .await;
 }
 
-/// Escape out of an open picker without applying; the picker closes and the
-/// stored preference is the caller's own next assertion.
-async fn dismiss_picker(tui: &Tui, vt: &mut Vt) {
-    tui.type_keys(b"\x1b");
-    until_screen(
-        tui,
-        vt,
-        |v| !screen(v).contains(PICKER),
-        "the picker closing on Escape",
-    )
-    .await;
+/// Light sleep between bounded document reads or screen pumps.
+async fn idle() {
+    tokio::time::sleep(POLL).await;
 }
 
-/// The stored preference must become `wanted` (`None` for Classic) while every
-/// canonical tree, the seeded tab order and the seeded active map stay exactly
-/// as seeded, and only `focus` may move — never backwards, never sideways.
-async fn swapped(
-    client: &Client,
-    space: &str,
-    seeded_trees: &BTreeMap<String, Tree>,
-    seeded_order: &[String],
-    seeded_active: &BTreeMap<String, String>,
-    focus: Option<&str>,
-    wanted: Option<LayoutProfile>,
-) {
+/// Wait until `space`'s preference is `wanted`; then assert, on the same
+/// read, that no other part of the document or profile map changed.
+async fn saved(client: &Client, space: &Space, wanted: Option<LayoutProfile>, before: &Document) {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let document = layout_document(client).await;
-        if saved_profile(&document, space) == wanted {
-            for (tab, tree) in seeded_trees {
-                let stored = document
-                    .tabs
-                    .get(tab)
-                    .and_then(|layout| layout.root.as_ref())
-                    .unwrap_or_else(|| panic!("{wanted:?} removed the canonical tree of {tab}"));
-                assert_eq!(
-                    stored, tree,
-                    "saving {wanted:?} rewrote the canonical tree of {tab}; document: {document:?}"
-                );
+        let now = layout_document(client).await;
+        if now.profiles.get(&space.key).copied() == wanted {
+            let mut expected = before.clone();
+            if let Some(profile) = wanted {
+                expected.profiles.insert(space.key.clone(), profile);
+            } else {
+                expected.profiles.remove(&space.key);
             }
-            assert_eq!(
-                document.order.get(space).map(Vec::as_slice),
-                Some(seeded_order),
-                "saving {wanted:?} changed the seeded tab order; document: {document:?}"
-            );
-            assert_eq!(
-                &document.active, seeded_active,
-                "saving {wanted:?} changed the active tab; document: {document:?}"
-            );
-            assert_eq!(
-                document.focus.as_deref(),
-                focus,
-                "saving {wanted:?} published or changed shared focus; document: {document:?}"
-            );
+            assert_eq!(now, expected, "saving {wanted:?} changed unrelated state");
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "the owned document never recorded {wanted:?} for {space}; document: {document:?}"
+            "the preference never became {wanted:?}: {:?}",
+            now.profiles.get(&space.key)
         );
-        tokio::time::sleep(POLL).await;
+        idle().await;
     }
 }
 
-/// Wait until the owned document's `focus` is exactly `expected`, bounded.
-async fn focused_on(client: &Client, expected: &str) {
+/// Wait, bounded, for a fresh focus revision whose `focus` is `wanted`.
+async fn focus_published(tui: &Tui, vt: &mut Vt, client: &Client, base: u64, wanted: &str) {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let document = layout_document(client).await;
-        if document.focus.as_deref() == Some(expected) {
+        tui.pump(vt);
+        let now = layout_document(client).await;
+        if now.focus_revision > base && now.focus.as_deref() == Some(wanted) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "the focus binding never published {expected}; document: {document:?}"
+            "focus never moved to {wanted}; document: {now:?}"
         );
-        tokio::time::sleep(POLL).await;
+        idle().await;
     }
+}
+
+/// Addresses, `created_ms` and pids of every live seeded shell.
+async fn shells(client: &Client) -> BTreeMap<String, (u64, u32)> {
+    let mut all = BTreeMap::new();
+    for terminal in client
+        .terminal_list(ListParams {
+            all: true,
+            ..ListParams::default()
+        })
+        .await
+        .expect("terminal.list")
+        .terminals
+    {
+        all.insert(
+            terminal.address,
+            (
+                terminal.created_ms,
+                terminal.pid.expect("a live seeded shell has a pid"),
+            ),
+        );
+    }
+    all
+}
+
+/// Every tab's canonical root, keyed by tab, for navigation comparisons that
+/// must ignore deliberate focus-field writes.
+fn layout_roots(document: &Document) -> BTreeMap<String, Option<Tree>> {
+    document
+        .tabs
+        .iter()
+        .map(|(tab, layout)| (tab.clone(), layout.root.clone()))
+        .collect()
+}
+
+/// `address`'s own marker from the seeded three-pane tab.
+fn marker_of(space: &Space, tab: usize, address: &str) -> String {
+    let at = space
+        .members(tab)
+        .iter()
+        .position(|member| member == address)
+        .expect("the address is a member of the tab");
+    space.markers(tab)[at].clone()
+}
+
+/// The next member in the canonical cycle: `current`'s successor in the
+/// tab's stored member order, the exact `prefix+tab` target.
+fn cycle_next(tree: &Tree, current: &str) -> String {
+    let members = tree.terminals();
+    let at = members
+        .iter()
+        .position(|member| member == current)
+        .expect("the focus is a member of the tab");
+    members[(at + 1) % members.len()].clone()
 }
 
 #[tokio::test]
 #[ignore = "needs HC_TUI_TEST_CORE: a real pinned herdr-core binary"]
-async fn workspace_profiles_swap_geometry() {
+async fn saved_profiles_project_and_restore() {
     let scratch = ScratchCore::spawn().await;
-    write_opt_in(&scratch);
+    write_config(&scratch);
     let client = connect(&scratch).await;
-
-    // Runtime preconditions from the real fixture, asserted rather than
-    // assumed: the seed is `terminal.run` plus the owned-document CAS, and
-    // the app's profile edit needs the same pair.
     for required in [method::TERMINAL_RUN, method::DOC_GET, method::DOC_SET] {
         assert!(
             client.capabilities().has_method(required),
@@ -403,482 +469,384 @@ async fn workspace_profiles_swap_geometry() {
         );
     }
 
-    // Real pane identities, seeded outside the TUI: three shells in each of
-    // two tabs, six in all.
-    for tab in 0..TAB_LABELS.len() {
-        for index in 0..3 {
-            seed(&scratch, &client, &format!("wp-{tab}-{index}"), tab).await;
+    // Seed tab 1 of alpha as the initial active tab and published focus.
+    let mut spaces = Vec::new();
+    let mut all = Vec::new();
+    for (space, markers) in SPACES {
+        let seeded = seed_space(&scratch, &client, space, markers).await;
+        for (.., own) in &seeded.layouts {
+            all.extend(own.iter().cloned());
         }
+        spaces.push(seeded);
     }
-    let by_tab = seeded(&client).await;
-    assert_eq!(by_tab.len(), 2, "expected two tabs: {by_tab:?}");
-    assert!(
-        by_tab.values().all(|panes| panes.len() == 3),
-        "expected three exact PTYs per tab: {by_tab:?}"
-    );
-
-    // The explicit canonical document: one workspace, its two tabs in the
-    // seeded order, a saved manual split inside each tab, and no `focus` and
-    // no `active` — non-activating exactly as integrated placement leaves it,
-    // so any later `focus`/`active` write is this test's own keys.
-    let raw_space = space_id();
-    let space = key(&raw_space);
-    let mut document = Document::default();
-    let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
-    let mut ordered_tabs: Vec<String> = Vec::new();
-    for (label, panes) in &by_tab {
-        let raw_tab = tab_id(&raw_space, label);
-        let tab_members: Vec<_> = panes.iter().map(|pane| pane.address.clone()).collect();
-        let tree = Tree::balanced(&tab_members, false).expect("each tab holds three members");
-        document.tabs.insert(
-            key(&raw_tab),
-            TabLayout {
-                root: Some(tree.clone()),
-                focused: tab_members.first().cloned(),
-                name: Some(label.clone()),
-                ..TabLayout::default()
-            },
-        );
-        trees.insert(key(&raw_tab), tree);
-        ordered_tabs.push(raw_tab);
-    }
-    ordered_tabs.sort();
-    document.order.insert(space.clone(), ordered_tabs.clone());
-    write_layout(&client, &document).await;
-    let seeded_document = layout_document(&client).await;
+    let (alpha, beta) = (&spaces[0], &spaces[1]);
+    let mut seed = document(&spaces);
+    let opener = alpha.members(1)[0].clone();
+    seed.active.insert(alpha.key.clone(), key(&alpha.tabs()[0]));
+    seed.publish_focus(opener.as_str());
+    set_document(&client, &seed).await;
+    let original = shells(&client).await;
     assert_eq!(
-        seeded_document, document,
-        "the seeded canonical document did not land"
-    );
-    assert!(
-        seeded_document.focus.is_none() && seeded_document.active.is_empty(),
-        "the seed is non-activating"
+        original.len(),
+        SPACES.len() * (1 + 2 + 3),
+        "two workspaces of six distinct shells"
     );
 
+    // The window opens on tab 1 of the explicit order with the stock
+    // 26-column sidebar, so the pane surface is 94 columns: Classic draws the
+    // manual tree at one, two and three panes.
     let mut tui = spawn_tui(&scratch);
     let mut vt = Vt::new(COLS, ROWS, 4096);
-    // The tab bar shows both named tabs once the isolated workspace projects.
+    // Nothing is sent before the seeded opener is both drawn and the
+    // published focus.
     until_screen(
         &tui,
         &mut vt,
-        |v| {
-            let s = screen(v);
-            TAB_LABELS.iter().all(|name| s.contains(*name))
-        },
-        "both seeded tabs in the tab bar",
+        |v| !drawn(v, &all).is_empty(),
+        "the first drawn shell",
     )
     .await;
+    let opened = focus_barrier(&tui, &mut vt, &client, 0, std::slice::from_ref(&opener)).await;
+    assert_eq!(
+        (opened.focus.as_deref(), opened.active.get(&alpha.key)),
+        (Some(opener.as_str()), Some(&key(&alpha.tabs()[0]))),
+        "the seeded opener is not the active tab and focus"
+    );
+    tokens(&tui, &mut vt, &all, alpha.markers(1), "the seeded opener").await;
+    tab(&tui, &mut vt, &client, &all, alpha, 2).await;
+    tab(&tui, &mut vt, &client, &all, alpha, 3).await;
 
-    // Geometry on the canonical area, for one, two and all identities: every
-    // named profile draws exactly one rectangle per identity it shows
-    // (Minimal draws only the focused one), invents none, and never overlaps
-    // two.
-    for tree in trees.values() {
-        let members = tree.terminals();
-        for count in [1usize, 2, members.len()] {
-            let ids: Vec<String> = members[..count].to_vec();
-            let demo = Tree::balanced(&ids, false).expect("nonempty members");
-            for profile in [
-                LayoutProfile::Minimal,
-                LayoutProfile::Grid,
-                LayoutProfile::Dwindle,
-            ] {
-                let (_, panes) = preview(
-                    profile,
-                    Some(&demo),
-                    &ids,
-                    ids.first().map(String::as_str),
-                    CANONICAL,
-                )
-                .unwrap_or_else(|| panic!("{profile:?} previewed nothing over {ids:?}"));
-                let want = if profile == LayoutProfile::Minimal {
-                    1
-                } else {
-                    count
-                };
-                assert_eq!(
-                    panes.len(),
-                    want,
-                    "{profile:?} over {count} identities drew {} panes, not {want}: {panes:?}",
-                    panes.len()
-                );
-                assert!(
-                    panes.iter().all(|(id, _)| ids.contains(id)),
-                    "{profile:?} over {count} identities invented a pane identity: {panes:?}"
-                );
-                let mut seen: Vec<Rect> = panes.iter().map(|(_, rect)| *rect).collect();
-                while let Some(one) = seen.pop() {
-                    assert!(
-                        seen.iter().all(|other| !overlaps(one, *other)),
-                        "{profile:?} over {count} identities overlapped two panes: {panes:?}"
-                    );
-                }
-            }
-        }
-        // Classic is the canonical tree itself: one rectangle per stored
-        // identity, and an explicit focus never moves the manual geometry.
-        let (layout, ids) = tree.layout(None);
-        let manual = layout
-            .panes(CANONICAL)
-            .into_iter()
-            .map(|pane| (ids[&pane.id].clone(), pane.rect))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            manual.keys().cloned().collect::<Vec<_>>(),
-            members,
-            "the canonical tree must draw one rectangle per stored identity"
-        );
-        let (focused_layout, focused_ids) = tree.layout(members.first().map(String::as_str));
-        let with_focus = focused_layout
-            .panes(CANONICAL)
-            .into_iter()
-            .map(|pane| (focused_ids[&pane.id].clone(), pane.rect))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            with_focus, manual,
-            "focusing one canonical pane must not move the manual geometry"
-        );
-    }
-
-    // 1. Picker → Grid: stored under the seeded workspace key, canonical
-    // kept, and no `focus` or `active` published by a preference write.
-    open_picker(&tui, &mut vt, LayoutProfile::Classic).await;
+    // Classic → Grid on that three-pane tab: three 31-column lanes are below
+    // `MIN_TILE_WIDTH`, so the frame collapses to the focused pane alone.
+    let before = layout_document(&client).await;
+    marked(&tui, &mut vt, LayoutProfile::Classic).await;
     choose(&tui, &mut vt, LayoutProfile::Classic, LayoutProfile::Grid).await;
-    swapped(
-        &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::new(),
-        None,
-        Some(LayoutProfile::Grid),
+    saved(&client, alpha, Some(LayoutProfile::Grid), &before).await;
+    let focused = layout_document(&client).await.tabs[&key(&alpha.tabs()[2])]
+        .focused
+        .clone()
+        .expect("the seeded tab focus");
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        &[marker_of(alpha, 3, &focused)],
+        "the collapsed Grid",
     )
     .await;
 
-    // 2. `alt+]` then `alt+[` cycle Grid → Dwindle → Grid, each written once.
-    for (keys, want) in [
-        (NEXT, LayoutProfile::Dwindle),
-        (PREVIOUS, LayoutProfile::Grid),
-    ] {
-        tui.type_keys(keys);
-        tui.pump(&mut vt);
-        swapped(
-            &client,
-            &space,
-            &trees,
-            &ordered_tabs,
-            &BTreeMap::new(),
-            None,
-            Some(want),
-        )
-        .await;
+    // The stock sidebar is persisted geometry: folding it to the 4-column
+    // strip widens the surface to 116 columns, and the same Grid recovers its
+    // three lanes at 38 columns.
+    tui.type_keys(SIDEBAR);
+    tokens(&tui, &mut vt, &all, alpha.markers(3), "the recovered Grid").await;
+    for tab_number in [1, 2, 3] {
+        tab(&tui, &mut vt, &client, &all, alpha, tab_number).await;
     }
 
-    // 3. Pane cycle: `prefix+tab` walks the stored canonical member order,
-    // the one focus oracle independent of how many lanes the post-chrome
-    // surface holds. The first cycle publishes exactly one `focus` and
-    // exactly one `active` entry; the preference, every tree and the tab
-    // order are untouched by it.
-    let first_focus = cycle_once(&tui, &mut vt, &client, &trees).await;
-    let active_tab = tab_of(&trees, &first_focus)
-        .unwrap_or_else(|| panic!("the cycle published {first_focus}, a member of no seeded tab"));
-    swapped(
-        &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::from([(space.clone(), active_tab.clone())]),
-        Some(&first_focus),
-        Some(LayoutProfile::Grid),
+    // Grid → Classic: the entry is removed, not stored, and the drawn frame
+    // is synced to that CAS before the next picker reads its mark.
+    let before = layout_document(&client).await;
+    marked(&tui, &mut vt, LayoutProfile::Grid).await;
+    choose(&tui, &mut vt, LayoutProfile::Grid, LayoutProfile::Classic).await;
+    saved(&client, alpha, None, &before).await;
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        alpha.markers(3),
+        "Classic's three lanes",
     )
     .await;
 
-    // The very next cycle focuses the successor of `first_focus` in that
-    // tab's stored member order — nonzero, so it proves a real move and not
-    // a republish of the same target.
-    let members = trees[&active_tab].terminals();
-    let at = members
-        .iter()
-        .position(|member| *member == first_focus)
-        .expect("the published focus is a member of its own tab");
-    let successor = members[(at + 1) % members.len()].clone();
-    assert_ne!(successor, first_focus, "cycle must move the focus");
+    // Classic → Minimal: the focused member alone, then a focus move.
+    let before = layout_document(&client).await;
+    marked(&tui, &mut vt, LayoutProfile::Classic).await;
+    choose(
+        &tui,
+        &mut vt,
+        LayoutProfile::Classic,
+        LayoutProfile::Minimal,
+    )
+    .await;
+    saved(&client, alpha, Some(LayoutProfile::Minimal), &before).await;
+    let focused = layout_document(&client).await.tabs[&key(&alpha.tabs()[2])]
+        .focused
+        .clone()
+        .expect("the seeded tab focus");
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        &[marker_of(alpha, 3, &focused)],
+        "Minimal's single pane",
+    )
+    .await;
+    for tab_number in [1, 2, 3] {
+        tab(&tui, &mut vt, &client, &all, alpha, tab_number).await;
+    }
+    let current = layout_document(&client).await;
+    let base = current.focus_revision;
+    let here = current.tabs[&key(&alpha.tabs()[2])]
+        .root
+        .clone()
+        .expect("three-pane root");
+    let next = cycle_next(&here, &focused);
     tui.type_keys(CYCLE_NEXT);
-    tui.pump(&mut vt);
-    focused_on(&client, &successor).await;
-    swapped(
-        &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::from([(space.clone(), active_tab.clone())]),
-        Some(&successor),
-        Some(LayoutProfile::Grid),
+    focus_published(&tui, &mut vt, &client, base, &next).await;
+
+    // The documented Alt chords cycle the preference one step each way.
+    let before = layout_document(&client).await;
+    tui.type_keys(NEXT);
+    saved(&client, alpha, Some(LayoutProfile::Grid), &before).await;
+    // Sync the drawn frame before the next cycle key: the chord reads the
+    // client's own projection, which must have caught up with the CAS above.
+    tokens(&tui, &mut vt, &all, alpha.markers(3), "Grid after alt-]").await;
+    let before = layout_document(&client).await;
+    tui.type_keys(PREVIOUS);
+    saved(&client, alpha, Some(LayoutProfile::Minimal), &before).await;
+    let focused = layout_document(&client).await.tabs[&key(&alpha.tabs()[2])]
+        .focused
+        .clone()
+        .expect("the tab focus");
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        &[marker_of(alpha, 3, &focused)],
+        "Minimal after alt-[",
     )
     .await;
 
-    // 4. Minimal, then Classic: Classic removes the entry instead of storing
-    // it, and the canonical trees stay byte-identical to the seeded ones.
-    open_picker(&tui, &mut vt, LayoutProfile::Grid).await;
-    choose(&tui, &mut vt, LayoutProfile::Grid, LayoutProfile::Minimal).await;
-    swapped(
-        &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::from([(space.clone(), active_tab.clone())]),
-        Some(&successor),
-        Some(LayoutProfile::Minimal),
-    )
-    .await;
-    open_picker(&tui, &mut vt, LayoutProfile::Minimal).await;
+    // Minimal → Dwindle through the picker: three regions again.
+    let before = layout_document(&client).await;
+    marked(&tui, &mut vt, LayoutProfile::Minimal).await;
     choose(
         &tui,
         &mut vt,
         LayoutProfile::Minimal,
-        LayoutProfile::Classic,
+        LayoutProfile::Dwindle,
     )
     .await;
-    swapped(
-        &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::from([(space.clone(), active_tab.clone())]),
-        Some(&successor),
-        None,
+    saved(&client, alpha, Some(LayoutProfile::Dwindle), &before).await;
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        alpha.markers(3),
+        "Dwindle's companions",
+    )
+    .await;
+    for tab_number in [1, 2, 3] {
+        tab(&tui, &mut vt, &client, &all, alpha, tab_number).await;
+    }
+
+    // Transient zoom on the now-three-pane Dwindle: `[ui] transient_zoom =
+    // true` makes `prefix+z` a client overlay, so the zoomed frame shows only
+    // the focused pane, unzooming shows all three again, and the document is
+    // identical on both sides.
+    let settled = layout_document(&client).await;
+    let focused = settled.tabs[&key(&alpha.tabs()[2])]
+        .focused
+        .clone()
+        .expect("the Dwindle tab focus");
+    tui.type_keys(ZOOM);
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        &[marker_of(alpha, 3, &focused)],
+        "the zoom overlay",
     )
     .await;
     assert_eq!(
-        saved_profile(&layout_document(&client).await, &space),
-        None,
-        "picking Classic must remove the stored preference, not store it"
+        layout_document(&client).await,
+        settled,
+        "a transient zoom wrote the layout document"
+    );
+    tui.type_keys(ZOOM);
+    tokens(&tui, &mut vt, &all, alpha.markers(3), "unzoomed Dwindle").await;
+    assert_eq!(
+        layout_document(&client).await,
+        settled,
+        "unzooming wrote the layout document"
     );
 
-    // 5. Store Grid again through the picker, detach, and read the
-    // preference, the order, the focus and the whole seeded pane set back
-    // from Core.
-    open_picker(&tui, &mut vt, LayoutProfile::Classic).await;
-    choose(&tui, &mut vt, LayoutProfile::Classic, LayoutProfile::Grid).await;
-    swapped(
+    // A second exact cycle move (Dwindle's presented tree follows the same
+    // canonical order), proven by the fresh revision; only `tab.focused`,
+    // `tab.previous`, `focus` and `focus_revision` may move, so roots,
+    // orders and profiles are compared.
+    let hop_from = layout_document(&client).await;
+    let base = hop_from.focus_revision;
+    let current = hop_from
+        .focus
+        .clone()
+        .expect("the previous cycle published a focus");
+    let here = hop_from.tabs[&key(&alpha.tabs()[2])]
+        .root
+        .clone()
+        .expect("three-pane root");
+    let next = cycle_next(&here, &current);
+    tui.type_keys(CYCLE_NEXT);
+    focus_published(&tui, &mut vt, &client, base, &next).await;
+    assert_eq!(
+        layout_roots(&layout_document(&client).await),
+        layout_roots(&hop_from),
+        "a focus move rewrote a canonical tree"
+    );
+
+    // Isolation: beta opens from `workspace_terminal`, whose preferred pane
+    // is the saved `focused` of beta's own active tab; alpha's stored state
+    // is untouched. Only its own active tab and focus move on the hop.
+    let at_hop = layout_document(&client).await;
+    tui.type_keys(NEXT_WORKSPACE);
+    let every_beta: Vec<String> = (1..=beta.tabs().len())
+        .flat_map(|tab| beta.members(tab).to_vec())
+        .collect();
+    let hop = focus_barrier(&tui, &mut vt, &client, at_hop.focus_revision, &every_beta).await;
+    // The arriving tab is whichever holds the fresh focus; the drawn frame
+    // must be that tab and nothing else of beta.
+    let at = (1..=beta.tabs().len())
+        .find(|tab| {
+            beta.members(*tab)
+                .contains(hop.focus.as_ref().expect("the hop's focus"))
+        })
+        .expect("the hop focused a beta member");
+    tokens(&tui, &mut vt, &all, beta.markers(at), "beta's arriving tab").await;
+    assert_eq!(
+        (&hop.profiles, &layout_roots(&hop)),
+        (&at_hop.profiles, &layout_roots(&at_hop)),
+        "the hop rewrote the stored layout"
+    );
+    assert_eq!(hop.order, at_hop.order);
+    let beta_three = tab(&tui, &mut vt, &client, &all, beta, 3).await;
+    assert_eq!(
+        beta_three.active.get(&beta.key),
+        Some(&key(&beta.tabs()[2])),
+        "beta's active tab is not the one it was left on"
+    );
+
+    // The return leg restores alpha's own active tab: its active entry was
+    // stored by the tab-3 switch and `workspace_terminal` reads it, so tab 3
+    // is already drawn again and no numbered jump is sent.
+    let at_return = layout_document(&client).await;
+    tui.type_keys(NEXT_WORKSPACE);
+    let returned = focus_barrier(
+        &tui,
+        &mut vt,
         &client,
-        &space,
-        &trees,
-        &ordered_tabs,
-        &BTreeMap::from([(space.clone(), active_tab.clone())]),
-        Some(&successor),
-        Some(LayoutProfile::Grid),
+        at_return.focus_revision,
+        alpha.members(3),
     )
     .await;
-    let address = [successor.as_str()];
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        alpha.markers(3),
+        "alpha's active tab again",
+    )
+    .await;
+    assert_eq!(
+        at_hop.focus.as_ref(),
+        returned.focus.as_ref(),
+        "the return leg did not restore alpha's stored focus"
+    );
+    assert_eq!(
+        at_hop.active.get(&alpha.key),
+        returned.active.get(&alpha.key),
+        "the return leg did not restore alpha's stored active tab"
+    );
+
+    // Detach from the three-pane tab, typed at the settled published focus.
+    let at_detach = layout_document(&client).await;
+    let address = at_detach
+        .focus
+        .clone()
+        .expect("a published focus in alpha's three-pane tab");
+    assert!(alpha.members(3).contains(&address));
     type_until_read(
         &tui,
         &mut vt,
         &client,
-        &address,
-        b"printf '%s%s\\n' before _detach\r",
+        &[address.as_str()],
+        b"printf '%s%s\\n' before_ detach\r",
         "before_detach",
     )
     .await;
     detach(&mut tui).await;
-    let after_detach = layout_document(&client).await;
     assert_eq!(
-        (
-            saved_profile(&after_detach, &space),
-            after_detach.order.get(&space).map(Vec::as_slice),
-            after_detach.focus.clone(),
-            after_detach.active.get(&space).cloned(),
-        ),
-        (
-            Some(LayoutProfile::Grid),
-            Some(ordered_tabs.as_slice()),
-            Some(successor.clone()),
-            Some(active_tab.clone()),
-        ),
-        "detach changed the preference, the order, the focus or the active tab"
-    );
-    assert_eq!(
-        seeded(&client).await,
-        by_tab,
-        "detach ended or replaced a seeded shell"
+        shells(&client).await,
+        original,
+        "detach ended or replaced a shell"
     );
 
-    // 6. Relaunch on the same scratch authority and read the restored
-    // preference through the client: the picker opens on Grid (its `>`
-    // cursor and `*` mark), the spacegram beside the list draws the focused
-    // member and the third identity, and the relaunch resumes the published
-    // focus rather than the first member of the tab.
+    // The relaunch restores the tab and the pane focused before detach: the
+    // same typed address is drawn again and its scrollback is intact, and no
+    // navigation is sent before that evidence exists.
     let mut tui = spawn_tui(&scratch);
     let mut vt = Vt::new(COLS, ROWS, 4096);
+    let marker = format!("WP-{}", marker_of(alpha, 3, &address));
+    // Require the exact shell's output before typing. The single probe
+    // below proves that this pane also regained interactive focus.
     until_screen(
         &tui,
         &mut vt,
         |v| {
-            let s = screen(v);
-            TAB_LABELS.iter().all(|name| s.contains(*name))
+            let text = screen(v);
+            text.contains("before_detach") && text.contains(&marker)
         },
-        "both seeded tabs after relaunch",
+        "the restored focus's own shell",
     )
     .await;
-    open_picker(&tui, &mut vt, LayoutProfile::Grid).await;
-    until_screen(
-        &tui,
-        &mut vt,
-        |v| cursor_row(&screen(v), LayoutProfile::Grid),
-        "the relaunched picker's cursor on the restored Grid",
-    )
-    .await;
-    let picker = screen(&vt);
-    assert!(
-        picker.contains(&format!("* {}", row(LayoutProfile::Grid))),
-        "the relaunched picker does not mark Grid as saved;\n{picker}"
+    assert_eq!(
+        layout_document(&client).await,
+        at_detach,
+        "the relaunch changed the settled layout document"
     );
-    assert!(
-        picker.contains(&successor),
-        "the relaunched Grid preview did not draw the focused member {successor};\n{picker}"
+    assert_eq!(
+        shells(&client).await,
+        original,
+        "the relaunch replaced a shell"
     );
-    let third = members
-        .iter()
-        .find(|member| **member != first_focus && **member != successor)
-        .expect("three seeded members");
-    assert!(
-        picker.contains(third),
-        "the relaunched Grid preview did not draw the third member {third};\n{picker}"
-    );
-    // Inspect the active member with Minimal without applying a profile.
-    tui.type_keys(b"k");
-    until_screen(
-        &tui,
-        &mut vt,
-        |v| cursor_row(&screen(v), LayoutProfile::Minimal),
-        "the Minimal preview without applying it",
-    )
-    .await;
-    let picker = screen(&vt);
-    assert!(
-        picker.contains(&successor),
-        "Minimal did not draw {successor};\n{picker}"
-    );
-    assert!(
-        !picker.contains(third),
-        "Minimal drew another member;\n{picker}"
-    );
-    dismiss_picker(&tui, &mut vt).await;
-    type_until_read(
+    let read = type_until_read(
         &tui,
         &mut vt,
         &client,
-        &address,
-        b"printf '%s%s\\n' after _reattach\r",
-        "after_reattach",
+        &[address.as_str()],
+        b"printf '%s%s\\n' after_ relaunch\r",
+        "after_relaunch",
     )
     .await;
-    assert!(
-        read_text(&client, &successor)
-            .await
-            .contains("before_detach")
-    );
-
-    let relaunched = layout_document(&client).await;
-    assert_eq!(
-        saved_profile(&relaunched, &space),
-        Some(LayoutProfile::Grid),
-        "the relaunched session lost the stored preference"
-    );
-    assert_eq!(
-        relaunched.focus.as_deref(),
-        Some(successor.as_str()),
-        "the relaunched session lost the published focus"
-    );
-    assert_eq!(
-        relaunched.active.get(&space),
-        Some(&active_tab),
-        "the relaunched session changed the active tab"
-    );
-    assert_eq!(
-        relaunched.order.get(&space).map(Vec::as_slice),
-        Some(ordered_tabs.as_slice()),
-        "the relaunch changed the seeded tab order"
-    );
-    for (tab, tree) in &trees {
-        assert_eq!(
-            relaunched
-                .tabs
-                .get(tab)
-                .and_then(|layout| layout.root.as_ref()),
-            Some(tree),
-            "the relaunch rewrote the canonical tree of {tab}"
-        );
-        // The relaunch never re-points a tab's stored focus: the tab that
-        // received the deliberate cycle keeps that member, every other tab
-        // keeps the seeded first member.
-        let expected = if *tab == active_tab {
-            successor.clone()
-        } else {
-            tree.terminals()
-                .first()
-                .cloned()
-                .expect("each seeded tab holds members")
-        };
-        assert_eq!(
-            relaunched
-                .tabs
-                .get(tab)
-                .and_then(|layout| layout.focused.clone()),
-            Some(expected),
-            "the relaunch re-pointed the tab focus of {tab}"
-        );
-    }
-    assert_eq!(
-        seeded(&client).await,
-        by_tab,
-        "the relaunched session launched or replaced a seeded shell"
-    );
-
+    assert_eq!(read, address, "the relaunch reached another shell");
     detach(&mut tui).await;
-
-    drop(client);
-    drop(tui);
+    let _ = client.close().await;
     scratch.finish().expect("scratch teardown");
 }
 
-/// The seeded tab whose canonical member set contains `terminal`.
-fn tab_of(trees: &BTreeMap<String, Tree>, terminal: &str) -> Option<String> {
-    trees.iter().find_map(|(tab, tree)| {
-        tree.terminals()
-            .iter()
-            .any(|member| member == terminal)
-            .then(|| tab.clone())
-    })
+/// Write the opt-in keys under the scratch XDG config.
+fn write_config(scratch: &ScratchCore) {
+    let dir = scratch.root.join("config").join("herdr");
+    std::fs::create_dir_all(&dir).expect("scratch config dir");
+    std::fs::write(dir.join("config.toml"), CONFIG).expect("scratch config");
 }
 
-/// One `prefix+tab`, then the newly published focus. The document is
-/// non-activating until this exact key, so the first read after the cycle is
-/// the member the cycle moved to — bounded, and asserted to be a member.
-async fn cycle_once(
-    tui: &Tui,
-    vt: &mut Vt,
-    client: &Client,
-    trees: &BTreeMap<String, Tree>,
-) -> String {
-    tui.type_keys(CYCLE_NEXT);
-    tui.pump(vt);
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        let document = layout_document(client).await;
-        if let Some(focus) = document.focus.clone() {
-            assert!(
-                tab_of(trees, &focus).is_some(),
-                "the cycle published {focus}, which is not a seeded member; document: {document:?}"
-            );
-            return focus;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the cycle never published a focus; screen was:\n{}",
-            screen(vt)
-        );
-        tui.pump(vt);
-        tokio::time::sleep(POLL).await;
-    }
+/// Write the seeded document once, through a versioned CAS `doc.set`.
+async fn set_document(client: &Client, document: &Document) {
+    let stored = client
+        .doc_get(DocGetParams {
+            name: LAYOUT_DOC.into(),
+            on: None,
+        })
+        .await
+        .expect("doc.get hc-tui");
+    client
+        .doc_set(DocSetParams {
+            name: LAYOUT_DOC.into(),
+            on: None,
+            value: serde_json::to_value(document).expect("the layout document serializes"),
+            version: stored.version,
+        })
+        .await
+        .expect("doc.set hc-tui");
 }

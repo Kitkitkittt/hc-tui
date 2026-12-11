@@ -59,7 +59,11 @@ pub enum Change {
 }
 
 impl Edit {
-    pub fn apply(&self, document: &mut Document) -> Result<(), String> {
+    /// Apply against the document this edit will be written over. `false`
+    /// means the request was already satisfied — nothing changed, so the
+    /// caller skips the write instead of storing an override or sending
+    /// `doc.set` (a resize with no eligible split, for example).
+    pub fn apply(&self, document: &mut Document) -> Result<bool, String> {
         self.apply_with_focus(document, true)
     }
 
@@ -67,7 +71,7 @@ impl Edit {
         &self,
         document: &mut Document,
         publish_focus: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (tab, space) = super::rebase::canonical(document, &self.tab, &self.space);
         let mut edit = self.clone();
         edit.tab = tab;
@@ -87,7 +91,7 @@ impl Edit {
         edit.apply_current(document, publish_focus)
     }
 
-    fn apply_current(&self, document: &mut Document, publish_focus: bool) -> Result<(), String> {
+    fn apply_current(&self, document: &mut Document, publish_focus: bool) -> Result<bool, String> {
         // A preference edit owns one key and nothing else: it runs before any
         // tab or order entry exists, so choosing a profile never creates a tab
         // the workspace did not have, and never touches focus, its revision or
@@ -100,7 +104,7 @@ impl Edit {
             } else {
                 document.profiles.insert(self.space.clone(), *profile);
             }
-            return Ok(());
+            return Ok(true);
         }
         if let Change::MoveTab {
             tab_id,
@@ -133,20 +137,36 @@ impl Edit {
                 let moved = order.remove(at);
                 order.insert(other, moved);
             }
-            return Ok(());
+            return Ok(true);
         }
         let root = super::rebase::merge(
             self,
             document,
             document.tabs.get(&self.tab).and_then(|t| t.root.as_ref()),
         )?;
-        let tab = document.tabs.entry(self.tab.clone()).or_default();
-        let (mut layout, mut ids) = root.layout(tab.focused.as_deref());
+        let existing = document.tabs.get(&self.tab);
+        let (mut layout, mut ids) = root.layout(existing.and_then(|tab| tab.focused.as_deref()));
         let find = |terminal: &str| {
             ids.iter()
                 .find(|(_, name)| name.as_str() == terminal)
                 .map(|(id, _)| *id)
         };
+        if let Change::Resize {
+            terminal,
+            direction,
+            area,
+            delta,
+        } = &self.change
+        {
+            let id = find(terminal).ok_or("Pane no longer exists")?;
+            if !delta.is_finite() {
+                return Err("Invalid split ratio".into());
+            }
+            if !layout.resize_pane(id, *direction, *delta, *area) {
+                return Ok(false);
+            }
+        }
+        let tab = document.tabs.entry(self.tab.clone()).or_default();
         let mut focus = None;
         match &self.change {
             Change::Focus(terminal) => {
@@ -186,18 +206,7 @@ impl Edit {
                 let second = find(second).ok_or("Pane no longer exists")?;
                 layout.swap_panes(first, second);
             }
-            Change::Resize {
-                terminal,
-                direction,
-                area,
-                delta,
-            } => {
-                let id = find(terminal).ok_or("Pane no longer exists")?;
-                if !delta.is_finite() {
-                    return Err("Invalid split ratio".into());
-                }
-                layout.resize_pane(id, *direction, *delta, *area);
-            }
+            Change::Resize { .. } => {}
             Change::Ratio {
                 expected,
                 path,
@@ -210,16 +219,17 @@ impl Edit {
                     return Err("Split no longer exists".into());
                 }
             }
+            // A saved marker is armed only while its terminal is still in
+            // the projected tab. The stored tree may retain a missing leaf.
             Change::Zoom(terminal) => {
                 find(terminal).ok_or("Pane no longer exists")?;
-                tab.zoomed = if tab.zoomed.as_ref() == Some(terminal) {
-                    None
-                } else {
-                    Some(terminal.clone())
-                };
+                let armed = tab
+                    .zoomed
+                    .as_deref()
+                    .is_some_and(|saved| super::guarded_layout::has_leaf(&self.fallback, saved));
+                tab.zoomed = (!armed).then(|| terminal.clone());
                 focus = Some(terminal.clone());
             }
-            Change::Name(name) => tab.name = Some(name.clone()),
             Change::NewTab { terminal, name } => {
                 let (single, mapping) = Tree::pane(terminal).layout(Some(terminal));
                 layout = single;
@@ -246,7 +256,7 @@ impl Edit {
             document.publish_focus(focus);
             document.active.insert(self.space.clone(), self.tab.clone());
         }
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -189,7 +189,18 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             if !pieces_ok && let Some(reason) = capabilities.explain_unavailable("terminal.put") {
                 return Err(reason);
             }
-            verify_incarnation(client, &terminal, created_ms, "Image paste").await?;
+            let current = incarnation(client, &terminal, created_ms, "Image paste").await?;
+            // The same authoritative read answers the content fence: a
+            // terminal carrying the managed-shell label is never an image
+            // destination, even when this watcher's publish never proved
+            // the label (an old or partial view). Refuse before any
+            // `terminal.put`/`put_begin` — no second RPC, no upload.
+            if current.labels.contains_key(super::session::WORKFLOW_LABEL) {
+                return Err(
+                    "A managed shell never receives an uploaded image; use an ordinary terminal"
+                        .into(),
+                );
+            }
             let path = if pieces_ok {
                 put_pieces(client, &terminal, &name, &bytes).await?
             } else {
@@ -204,6 +215,7 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
         | Action::CancelSession(_)
         | Action::ReconcileSession { .. }
         | Action::PlaceSession(_)
+        | Action::PlaceProvenSession { .. }
         | Action::Close { .. }
         | Action::Forget { .. } => unreachable!("dispatched in rpc::run"),
     }
@@ -356,6 +368,21 @@ pub(super) async fn verify_incarnation(
     created_ms: u64,
     what: &str,
 ) -> Result<(), String> {
+    incarnation(client, terminal, created_ms, what)
+        .await
+        .map(|_| ())
+}
+
+/// `verify_incarnation` that also hands back the authoritative record the
+/// check already fetched, so a caller whose write depends on further
+/// fields gates on this one read instead of a second one. Every other
+/// caller keeps `verify_incarnation`'s behaviour unchanged.
+async fn incarnation(
+    client: &Client,
+    terminal: &str,
+    created_ms: u64,
+    what: &str,
+) -> Result<hc_proto::terminal::Terminal, String> {
     let current = client
         .terminal_get(TerminalParams {
             terminal: terminal.into(),
@@ -366,5 +393,5 @@ pub(super) async fn verify_incarnation(
     if current.created_ms != created_ms {
         return Err(format!("{what} target was replaced; reopen the menu"));
     }
-    Ok(())
+    Ok(current)
 }

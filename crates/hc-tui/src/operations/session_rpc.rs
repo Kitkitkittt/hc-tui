@@ -176,9 +176,8 @@ pub(super) enum Landed {
     Confirmed(Written, Recoverable),
     /// This request is `Placed`, but its receipt names another identity.
     Different(Recoverable),
-    /// The document read, but this request's row is not `Placed` (or is
-    /// absent): this placement write did not land, so the caller's own
-    /// unplaced status stands.
+    /// No placement receipt was observed. The read does not fence a
+    /// pending compare-and-set, so it cannot prove the write failed.
     Absent,
     /// The document could not be read or decoded. This proves nothing and is
     /// never reported as "not placed".
@@ -278,8 +277,8 @@ pub(super) async fn landed(
     let Some(record) = records.remove(key) else {
         return Landed::Absent;
     };
-    // A row that is not `Placed` proves only that this placement write did
-    // not land; it never names an acceptance to publish.
+    // A non-Placed row has no acceptance to publish; a pending write may
+    // still land after this read.
     if record.stage != Stage::Placed {
         return Landed::Absent;
     }

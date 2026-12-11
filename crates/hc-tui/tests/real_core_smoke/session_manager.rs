@@ -129,6 +129,10 @@ async fn until_text(tui: &Tui, vt: &mut Vt, pred: impl Fn(&str) -> bool, what: &
 /// The owned layout document as Core holds it now — read straight from the
 /// core, not from the TUI's cached copy.
 async fn layout_document(client: &Client) -> Document {
+    read_layout_document(client).await.0
+}
+
+async fn read_layout_document(client: &Client) -> (Document, u64) {
     let stored = client
         .doc_get(DocGetParams {
             name: LAYOUT_DOC.into(),
@@ -136,17 +140,10 @@ async fn layout_document(client: &Client) -> Document {
         })
         .await
         .expect("doc.get hc-tui");
-    Document::decode(stored.value).expect("the owned layout document decodes")
-}
-
-/// The stored ledger entry for `request`: `(stage, address, created_ms)`.
-fn ledger_entry(document: &Document, request: &str) -> Option<(String, String, u64)> {
-    let entry = document.extra.get(session::LEDGER)?.get(request)?;
-    Some((
-        entry["stage"].as_str()?.to_owned(),
-        entry["address"].as_str()?.to_owned(),
-        entry["created_ms"].as_u64()?,
-    ))
+    (
+        Document::decode(stored.value).expect("the owned layout document decodes"),
+        stored.version,
+    )
 }
 
 /// `<label>: "<value>"` as the card draws it inside its bordered frame: the
@@ -187,9 +184,8 @@ async fn open_ready_manager(tui: &Tui, vt: &mut Vt) {
     );
 }
 
-/// Manager → form → review, asserting each draw landed before the next key.
+/// Open the form from the visible manager and confirm the read-only review.
 async fn review_shell(tui: &Tui, vt: &mut Vt, what: &str) {
-    open_ready_manager(tui, vt).await;
     tui.type_keys(NEW_SESSION);
     until_text(tui, vt, |s| s.contains(FORM), what).await;
     tui.type_keys(REVIEW_FORM);
@@ -252,6 +248,7 @@ async fn session_manager_shell_create() {
 
     // 1. Manager → form → review → cancel: nothing is sent, and the
     // manager comes back.
+    open_ready_manager(&tui, &mut vt).await;
     review_shell(&tui, &mut vt, "creation form").await;
     tui.type_keys(BACK);
     until_text(
@@ -266,9 +263,9 @@ async fn session_manager_shell_create() {
         "cancelling a review launched a terminal or wrote the owned layout"
     );
 
-    // 2. Reopen and review again: the card names the connected core, keeps
-    // the directory to Core, places a new workspace, and has no anchor — a
-    // review without a focused terminal must not invent one.
+    // 2. Review again from the restored manager: the card names the connected
+    // Core, uses its default directory, and places a new workspace without
+    // inferring an anchor from a terminal that does not exist.
     review_shell(&tui, &mut vt, "second creation form").await;
     let card = screen(&vt);
     assert_eq!(
@@ -356,23 +353,36 @@ async fn session_manager_shell_create() {
         "the ready notice does not name {};\n{outcome}",
         created.address
     );
-    let document = layout_document(&client).await;
-    let receipt = ledger_entry(&document, &request)
-        .unwrap_or_else(|| panic!("no ledger entry for the reviewed request {request}"));
+    let (document, version) = read_layout_document(&client).await;
+    let entry = &document.extra[session::LEDGER][&request];
+    assert_eq!(entry["stage"], PLACED);
+    let placement: session::Placement = serde_json::from_value(entry["placement"].clone())
+        .expect("the ledger records the reviewed destination");
+    let receipt = placement.receipt.as_ref().expect("the committed receipt");
     assert_eq!(
-        (receipt.0.as_str(), receipt.1.as_str(), receipt.2),
-        (PLACED, created.address.as_str(), created.created_ms),
-        "the placed receipt does not name the created incarnation"
+        (receipt.address.as_str(), receipt.created_ms, receipt.pid),
+        identity(created),
+        "the receipt must name this exact terminal incarnation"
     );
-    let holders = document.tabs.values().filter(|tab| {
-        tab.root
-            .as_ref()
-            .is_some_and(|root| root.terminals().contains(&created.address))
-    });
     assert_eq!(
-        holders.count(),
+        receipt.version, version,
+        "the receipt names the placement CAS"
+    );
+    let placed = document.tabs[&placement.tab]
+        .root
+        .as_ref()
+        .expect("the reviewed tab root");
+    assert_eq!(placed.terminals(), [created.address.as_str()]);
+    assert_eq!(
+        document.tabs.len(),
         1,
-        "the created shell must be in exactly one tab"
+        "the scratch layout has only the reviewed tab"
+    );
+    let adoption = &document.adoptions[&placement.space];
+    assert_eq!(created.labels.get("herdr.space"), Some(&adoption.space));
+    assert_eq!(
+        created.labels.get("herdr.tab"),
+        adoption.tabs.get(&placement.tab)
     );
     // A placement never publishes focus or an active tab: the document's
     // `focus` and `active` maps are exactly the seeded empty ones. (The

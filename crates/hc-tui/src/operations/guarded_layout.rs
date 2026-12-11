@@ -43,6 +43,108 @@ pub(super) fn apply(
     }
 }
 
+/// The exact live incarnation a recovery proved for a split anchor.
+///
+/// A recovered split has no reviewed tree, so only the stored canonical root
+/// may describe the tab; the target must still be that live leaf. Recovery
+/// therefore never needs a fallback tree: a tab with no stored root is a
+/// refusal, not something rebuilt from inventory.
+pub(super) struct ProvenAnchor<'a> {
+    pub address: &'a str,
+    pub created_ms: u64,
+    pub pid: u32,
+}
+
+/// Apply a recovered split at its stored canonical tab, fencing the anchor by
+/// the exact incarnation the caller proved from the watched inventory.
+///
+/// Only the stored root is used (no fallback, no membership from inventory),
+/// and the resulting tree is the stored tree plus this one sibling, so manual
+/// ratios, `focused`, `previous` and `zoomed` survive. The document CAS
+/// fences only the layout: a Core replacement that reused the anchor address
+/// between the proof and this write cannot be told apart, and that window is
+/// stated rather than hidden.
+pub(super) fn apply_proven_split(
+    document: &mut Document,
+    placement: &super::session::Placement,
+    address: &str,
+    anchor: &ProvenAnchor<'_>,
+) -> Result<(), String> {
+    let Some(split) = &placement.split else {
+        return Err("A proven placement needs a reviewed split".into());
+    };
+    if anchor.created_ms == 0 || anchor.pid == 0 {
+        return Err("The proved split anchor has no live incarnation".into());
+    }
+    if split.target != anchor.address {
+        return Err("The proved anchor is not the reviewed split target".into());
+    }
+    if address.is_empty() || address.contains('/') {
+        return Err("The placement needs one local terminal address".into());
+    }
+    if present_anywhere(document, address) {
+        return Err(format!(
+            "The placed terminal {address} is already in a stored tab"
+        ));
+    }
+    let (tab, _) = super::rebase::canonical(document, &placement.tab, &placement.space);
+    // Cloned in one statement so the immutable borrow ends before the write.
+    let mut root =
+        recovered_split_root(document, &placement.tab, &placement.space, &split.target)?.clone();
+    if has_leaf(&root, address) {
+        return Err(format!(
+            "The placed terminal {address} is already in this tab"
+        ));
+    }
+    if !split_leaf(&mut root, &split.target, address, split.vertical) {
+        return Err("Split target no longer exists".into());
+    }
+    if !root.valid() {
+        return Err("Invalid resulting layout".into());
+    }
+    document.tabs.entry(tab).or_default().root = Some(root);
+    Ok(())
+}
+
+/// The stored canonical root of `tab` when it holds `target` as a live,
+/// untombstoned leaf: exactly what a recovered split may split. A tab with no
+/// durable root is never rebuilt from inventory, so both the recovery card
+/// and [`apply_proven_split`] refuse with this one reason instead of
+/// inventing a tree.
+pub(super) fn recovered_split_root<'a>(
+    document: &'a Document,
+    tab: &str,
+    space: &str,
+    target: &str,
+) -> Result<&'a Tree, String> {
+    let (tab, space) = super::rebase::canonical(document, tab, space);
+    if tab.is_empty() || space.is_empty() {
+        return Err("The reviewed tab has no canonical identity".into());
+    }
+    if document.closed.contains_key(target) {
+        return Err(format!(
+            "The split target {target} was closed; review the placement again"
+        ));
+    }
+    let Some(root) = document
+        .tabs
+        .get(&tab)
+        .and_then(|layout| layout.root.as_ref())
+    else {
+        return Err(
+            "The reviewed tab has no stored layout; a recovered split is not placed from \
+             inventory"
+                .into(),
+        );
+    };
+    if !has_leaf(root, target) {
+        return Err(format!(
+            "The split target {target} is not a leaf of the stored tab; review the placement again"
+        ));
+    }
+    Ok(root)
+}
+
 /// The reservation guard a placement needs: another unresolved attempt may
 /// not already reserve the same vacant new-tab slot. Distinct consent
 /// authorizes a separate launch, never overwriting a slot another attempt
@@ -227,7 +329,7 @@ fn live(closed: Option<u64>, created: Option<&u64>) -> bool {
 }
 
 /// Whether `terminal` is one leaf of `tree`, without copying the addresses.
-fn has_leaf(tree: &Tree, terminal: &str) -> bool {
+pub(super) fn has_leaf(tree: &Tree, terminal: &str) -> bool {
     match tree {
         Tree::Pane { terminal: id } => id == terminal,
         Tree::Split { first, second, .. } => {
@@ -404,6 +506,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: false,
+            anchor: None,
         });
         apply(&mut document, &placement, "t4", Some((&fallback, &members))).unwrap();
         // t2 never existed in the stored root: the fallback cannot add or
@@ -452,6 +555,7 @@ mod tests {
         split.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: false,
+            anchor: None,
         });
         assert!(vacant_slot(&document, &split, "mine").is_ok());
         // A finished attempt no longer holds the slot.
@@ -473,6 +577,7 @@ mod tests {
         first.split = Some(SplitPlacement {
             target: "t2".into(),
             vertical: true,
+            anchor: None,
         });
         apply(&mut document, &first, "t4", None).unwrap();
         let layout = &document.tabs[EXISTING];
@@ -500,6 +605,7 @@ mod tests {
         again.split = Some(SplitPlacement {
             target: "t3".into(),
             vertical: false,
+            anchor: None,
         });
         apply(&mut document, &again, "t5", None).unwrap();
         let expected = Tree::split(
@@ -524,6 +630,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "gone".into(),
             vertical: false,
+            anchor: None,
         });
         assert!(apply(&mut document, &placement, "t4", None).is_err());
 
@@ -531,6 +638,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t2".into(),
             vertical: false,
+            anchor: None,
         });
         let before = document.clone();
         assert!(apply(&mut document, &placement, "t4", None).is_err());
@@ -540,6 +648,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: false,
+            anchor: None,
         });
         assert!(apply(&mut document, &placement, "t2", None).is_err());
     }
@@ -554,6 +663,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: true,
+            anchor: None,
         });
         apply(&mut document, &placement, "t4", Some((&tree, &members))).unwrap();
         // t2's tombstone is newer than its reviewed creation, so only t1 is
@@ -571,6 +681,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: false,
+            anchor: None,
         });
         assert!(apply(&mut document, &placement, "t4", None).is_err());
         assert!(document.tabs.is_empty(), "nothing is created");
@@ -591,6 +702,7 @@ mod tests {
         placement.split = Some(SplitPlacement {
             target: "t1".into(),
             vertical: false,
+            anchor: None,
         });
         assert!(apply(&mut document, &placement, "t4", None).is_err());
         assert_eq!(document, before);

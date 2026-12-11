@@ -65,12 +65,21 @@ an unclaimed reservation, `s` to reconcile an uncertain outcome from Core, or
 review, `y` applies that placement and `Esc` sends nothing. These actions never
 launch a replacement. Placed receipts record the committed layout change, not
 whether the terminal is still live or can accept input.
+Search by request ID to find retained **Not dispatched** records after an
+uncertain retirement. They are read-only and cannot be submitted again.
+A split review records the anchor's address, creation time, and PID. To
+recover a split, the original incarnation must still be live and present in
+the saved tab tree. An older attempt that stored only the address cannot be
+placed as a split. Core cannot check the anchor and write the tree atomically,
+so a replacement between those operations cannot be ruled out.
 
 The standard new-workspace, new-tab, and split shortcuts use the same guarded
 shell creation rules even when no new bindings are configured. When no launch
 is unresolved, the shortcut or name confirmation submits an eligible shell.
 If an earlier attempt is unresolved, review that attempt or explicitly confirm
-a distinct launch. If the set of attempts changes after review, review again.
+a distinct launch. Use `←`/`→` or `PageUp`/`PageDown` if the review spans
+pages. Every listed request must be shown before **y create distinct** is
+available. If the set of attempts changes after review, review again.
 A newly placed shell does not take shared focus and remains read-only under
 the Core limitation below; these shortcuts do not retain stock auto-attach.
 Placement that requires promoting an existing terminal is not available on

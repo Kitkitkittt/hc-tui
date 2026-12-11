@@ -158,6 +158,7 @@ async fn workspace_creation_launches_a_reviewed_session_and_records_its_adoption
         application: session::Application::Shell,
         cwd: "/home/user/work".into(),
         creation,
+        split_anchor: None,
     };
     let server = tokio::spawn(async move {
         hello(

@@ -293,17 +293,34 @@ impl App {
         {
             return;
         }
-        if self
-            .dialog
-            .as_ref()
-            .is_some_and(|dialog| matches!(dialog.body, Body::SessionReview(_)))
+        if let Some(Dialog {
+            body: Body::SessionReview(review),
+            ..
+        }) = &self.dialog
             && combo.code != KeyCode::Esc
         {
-            if combo.code == KeyCode::Char('y')
-                && combo.modifiers.is_empty()
-                && key.input.action == hc_vt::Action::Press
-            {
-                self.save_dialog();
+            // Only this card's own consent, and its pages, move it: no other
+            // key is a confirmation.
+            if combo.modifiers.is_empty() && key.input.action == hc_vt::Action::Press {
+                match combo.code {
+                    KeyCode::Char('y') => {
+                        self.save_dialog();
+                        return;
+                    }
+                    KeyCode::Right | KeyCode::PageDown => {
+                        if review.turn_page(true) {
+                            self.dialog_hits.primary = Default::default();
+                        }
+                        return;
+                    }
+                    KeyCode::Left | KeyCode::PageUp => {
+                        if review.turn_page(false) {
+                            self.dialog_hits.primary = Default::default();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -378,6 +395,17 @@ impl App {
                 return;
             }
             Body::SessionReview(review) => {
+                // A distinct card submits only what its drawn pages showed;
+                // anything else reopens the manager and sends nothing.
+                if !review.confirm_allowed(self) {
+                    review.reviewed_cancel();
+                    self.open_session_manager();
+                    self.show_notice(
+                        "Session creation unavailable",
+                        "Review every listed attempt before confirming",
+                    );
+                    return;
+                }
                 self.submit_session(*review);
                 return;
             }

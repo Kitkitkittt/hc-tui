@@ -14,17 +14,22 @@ use hc_proto::{
     client::{CallError, Client},
     doc::DocSetParams,
 };
+use serde::{Deserialize, Serialize};
 
-/// An anchor recorded by address cannot be fenced by an incarnation: the
-/// pinned Core API has no expected-incarnation or atomic-promote call, so an
-/// address Core reused for a replacement after review is the same string. The
-/// guarded apply refuses a tombstoned anchor and, for a tab with no durable
-/// root, keeps only fallback members whose reviewed incarnation survives that
-/// tombstone — but a replacement after review cannot be told apart from the
-/// reviewed terminal, and nothing here claims otherwise.
-const ANCHOR_CAVEAT: &str = "a split anchor is recorded by address only, and Core's pinned API \
-     has no expected-incarnation or atomic-promote call, so a replacement that reused the anchor's \
-     address after review is indistinguishable from the reviewed terminal";
+/// The one race this transaction cannot close. The split anchor is reviewed
+/// and persisted as its exact address, `created_ms` and pid, and every CAS
+/// attempt re-reads the live record and refuses any mismatch. Core's pinned
+/// API still has no expected-incarnation field on `doc.set` and no
+/// atomic-promote call, so the final `terminal.get` that proves the anchor and
+/// the `doc.set` that writes the layout are two calls: a replacement that
+/// reused the anchor's address *between that read and that write* is
+/// indistinguishable from the reviewed terminal. Nothing here claims
+/// otherwise; a legacy record that never stored the incarnation is refused
+/// outright rather than placed from its address.
+const ANCHOR_CAVEAT: &str = "every attempt re-reads the split anchor and refuses a changed \
+     created_ms or pid, but Core has no expected-incarnation field on doc.set, so a replacement \
+     that reused the anchor's address between the final terminal.get and the layout write is \
+     indistinguishable from the reviewed terminal";
 
 /// Every method a stored placement needs. A missing one is a refusal.
 const REQUIRED: &[&str] = &["doc.get", "doc.set", "terminal.get"];
@@ -36,21 +41,71 @@ pub(super) type Fallback<'a> = Option<(
     &'a std::collections::BTreeMap<String, u64>,
 )>;
 
+/// The exact split anchor a review sampled from the reviewed target on the
+/// live watch, frozen into the stored plan and the request alike.
+/// `created_ms` and `pid` are the incarnation: identity is never derived from
+/// a title, cwd or alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitAnchor {
+    pub address: String,
+    pub created_ms: u64,
+    pub pid: u32,
+}
+
+/// What a recovery card froze before `PlaceSession` may write: the attempt,
+/// its exact terminal facts and, for a split, the live anchor incarnation.
+///
+/// The card discloses the plan's own persisted anchor and keeps exactly it
+/// across its confirm; a proof for another attempt, route, core or anchor
+/// refuses instead of being rebuilt. The document CAS fences the layout only: Core
+/// has no atomic terminal fence, so a replacement that reused the anchor
+/// address inside this window is indistinguishable and stays a stated race.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementProof {
+    pub request: String,
+    pub core: String,
+    pub route: super::session::Route,
+    pub facts: SessionFacts,
+    pub anchor: Option<SplitAnchor>,
+}
+
+impl PlacementProof {
+    /// Whether `anchor` is a live incarnation worth freezing.
+    pub fn live_anchor(anchor: &SplitAnchor) -> bool {
+        !anchor.address.is_empty() && anchor.created_ms > 0 && anchor.pid > 0
+    }
+}
+
 /// Place a just-created attempt at its reviewed placement.
 pub(super) async fn place(
     client: &Client,
     identity: Recoverable,
     observed: &SessionFacts,
     fallback: Fallback<'_>,
+    split_anchor: Option<&SplitAnchor>,
 ) -> Result<SessionResult, String> {
-    let Outcome::Session(result) = place_from(client, identity, observed, fallback).await? else {
+    let placed = place_from(client, identity, observed, fallback, split_anchor, None).await?;
+    let Outcome::Session(result) = placed else {
         return Err("Placement answered another kind of outcome".into());
     };
     Ok(*result)
 }
 
-/// Place a stored `Created` attempt from a fresh start: the same transaction,
-/// no reviewed tree and no launch.
+/// Place a recovered `Created` attempt with the proof its recovery card froze.
+/// The same one CAS, no reviewed tree and no launch; a proof that names
+/// another attempt, route, core, terminal or anchor refuses instead of being
+/// rebuilt.
+pub(super) async fn place_proven(
+    client: &Client,
+    identity: Recoverable,
+    proof: PlacementProof,
+) -> Result<Outcome, String> {
+    place_from(client, identity, &proof.facts, None, None, Some(&proof)).await
+}
+
+/// Place a stored attempt with no proof: a reviewed new tab only. A stored
+/// split is refused here and must go through [`place_proven`] with the exact
+/// anchor its recovery card observed, so nothing is rebuilt from inventory.
 pub(super) async fn place_stored(
     client: &Client,
     identity: Recoverable,
@@ -61,7 +116,7 @@ pub(super) async fn place_stored(
             "This attempt has no exact terminal to place",
         ));
     };
-    place_from(client, identity, &observed, None).await
+    place_from(client, identity, &observed, None, None, None).await
 }
 
 /// The one placement: gates, exact live proof, then the fenced CAS.
@@ -70,6 +125,8 @@ async fn place_from(
     identity: Recoverable,
     observed: &SessionFacts,
     fallback: Fallback<'_>,
+    split_anchor: Option<&SplitAnchor>,
+    proof: Option<&PlacementProof>,
 ) -> Result<Outcome, String> {
     if client.core().id != identity.core {
         return Err("Core identity changed; review the session again".into());
@@ -152,87 +209,138 @@ async fn place_from(
             "Only a created attempt can be placed; reconcile it first",
         ));
     }
-    if pinned.split.is_some() && fallback.is_none() {
-        return Ok(denied(reviewed, &recovered_split_caveat()));
-    }
-    // The live record must still be the exact accepted incarnation.
-    let Some(record) = read(client, &observed.address).await else {
+    // A split is placed either from this invocation's own launch, whose exact
+    // anchor identity was reviewed, or from a recovery card's frozen proof.
+    // Both are one `LiveProof`; nothing is rebuilt from inventory, no pid is
+    // learned after launch, and no other leaf ever substitutes.
+    // A new-tab plan never carries a split anchor; a stored placement that
+    // does is inconsistent and is reviewed again rather than ignored.
+    if pinned.split.is_none() && split_anchor.is_some() {
         return Ok(denied(
             reviewed,
-            &format!("{} is no longer on this core", observed.address),
+            "A reviewed split anchor was carried for a new tab; review again",
         ));
+    }
+    // The plan's own persisted anchor is the one reviewed identity a split
+    // placement may use; a record written before it existed has only an
+    // address, and nothing is placed from that.
+    let persisted = match pinned.split.as_ref() {
+        Some(split) => match split.anchor.as_ref() {
+            Some(anchor) if anchor.address == split.target => Some(anchor),
+            Some(_) => {
+                return Ok(denied(
+                    reviewed,
+                    "The stored split anchor names another target; review the placement again",
+                ));
+            }
+            None => return Ok(denied(reviewed, super::session::LEGACY_SPLIT_BLOCKED)),
+        },
+        None => None,
     };
-    if !exact(&record, &observed.request, Some(observed)) {
-        return Ok(denied(
-            reviewed,
-            &format!(
-                "{} is not the accepted incarnation of this request",
-                observed.address
-            ),
-        ));
-    }
-    // The live record's origin epoch must still be the row's retained one.
-    let live_epoch = epoch_of(&record);
-    if !epoch.is_empty() && live_epoch != epoch {
-        return Ok(denied(
-            reviewed,
-            "The core restarted since the attempt; its terminal may have been replaced, \
-             so the placement was not applied",
-        ));
-    }
-    if let Some(split) = &pinned.split {
-        // The reviewed anchor must still be exactly the incarnation this
-        // caller reviewed. `terminal.get` proves the address is live and its
-        // `created_ms` equal to the reviewed one before the CAS re-checks it
-        // against the tree; no live cwd or alias is consulted.
-        let Some(incarnation) =
-            fallback.and_then(|(_, incarnations)| incarnations.get(&split.target))
-        else {
-            // No reviewed incarnation: the anchor is not this review's.
+    let live = match (pinned.split.as_ref(), proof) {
+        (None, None) => None,
+        (None, Some(_)) => {
             return Ok(denied(
                 reviewed,
-                &format!(
-                    "the split anchor {} was never observed at review; review the placement again",
-                    split.target
-                ),
-            ));
-        };
-        let Some(anchor) = read(client, &split.target).await else {
-            return Ok(denied(
-                reviewed,
-                &format!(
-                    "the split anchor {} is no longer on this core",
-                    split.target
-                ),
-            ));
-        };
-        if anchor.created_ms != *incarnation || anchor.state != "live" {
-            return Ok(denied(
-                reviewed,
-                &format!(
-                    "the split anchor {} was replaced since review ({} ms, not {} ms); \
-                     review the placement again",
-                    split.target, anchor.created_ms, incarnation
-                ),
+                "The placement proof names a split anchor for a new tab; review again",
             ));
         }
-    }
-    let (written, row) = match placed(
+        (Some(split), None) => {
+            // The immediate path uses only the anchor this review observed
+            // before the launch: its address, `created_ms` and pid. A pid
+            // first learned from the launched terminal is never substituted.
+            let Some(reviewed_anchor) = split_anchor else {
+                // A stored split has no launch of its own: it is placed from
+                // the recovery card's frozen proof, never from this path.
+                return Ok(denied(reviewed, &recovered_split_caveat()));
+            };
+            if reviewed_anchor.address != split.target
+                || !PlacementProof::live_anchor(reviewed_anchor)
+                || persisted != Some(reviewed_anchor)
+            {
+                return Ok(denied(
+                    reviewed,
+                    &format!(
+                        "the reviewed split anchor {} is not the one stored with this placement; \
+                         review the placement again",
+                        split.target
+                    ),
+                ));
+            }
+            // A reviewed member incarnation, when the tree carries one, must
+            // agree with the anchor's own creation time.
+            if fallback
+                .and_then(|(_, incarnations)| incarnations.get(&split.target).copied())
+                .is_some_and(|created| created != reviewed_anchor.created_ms)
+            {
+                return Ok(denied(
+                    reviewed,
+                    &format!(
+                        "the reviewed split anchor {} disagrees with the reviewed tree; review \
+                         the placement again",
+                        split.target
+                    ),
+                ));
+            }
+            Some(reviewed_anchor.clone())
+        }
+        (Some(split), Some(proof)) => {
+            // A recovery card's frozen proof must name this attempt exactly:
+            // another request, core, route, terminal or anchor refuses and the
+            // card must re-observe, never substitute at confirm.
+            if proof.request != reviewed.request
+                || proof.core != reviewed.core
+                || proof.route != reviewed.route
+                || reviewed.facts().as_ref() != Some(&proof.facts)
+            {
+                return Ok(denied(
+                    reviewed,
+                    "The placement proof names another attempt; review and confirm again",
+                ));
+            }
+            let Some(anchor) = &proof.anchor else {
+                return Ok(denied(
+                    reviewed,
+                    "The placement proof has no split anchor; review again",
+                ));
+            };
+            if anchor.address != split.target
+                || !PlacementProof::live_anchor(anchor)
+                || persisted != Some(anchor)
+            {
+                return Ok(denied(
+                    reviewed,
+                    "The placement proof's anchor is not the stored reviewed split anchor, or \
+                     has no live incarnation; review and confirm again",
+                ));
+            }
+            Some(anchor.clone())
+        }
+    };
+    let mut proof = LiveProof {
+        terminal: LiveTerminal {
+            facts: observed.clone(),
+            epoch: String::new(),
+        },
+        anchor: live,
+        fallback,
+    };
+    let result = placed(
         client,
         snapshot,
         &reviewed.request,
         &pinned,
         observed,
-        &live_epoch,
-        fallback,
+        &mut proof,
     )
-    .await
-    {
+    .await;
+    // The write stamped the epoch of the last attempt's own live read, so
+    // the uncertain read-back must match that one.
+    let live_epoch = proof.terminal.epoch.clone();
+    let (written, row) = match result {
         Ok(result) => result,
         Err(Refusal::Refused(reason)) => return Ok(denied(reviewed, &reason)),
         Err(Refusal::Unobserved(reason)) => {
-            // An uncertain write is read back, never resent.
-            // The write stamped `live_epoch`, so the read-back must match it.
             return unsettled(client, reviewed, &pinned, observed, &live_epoch, &reason).await;
         }
     };
@@ -243,14 +351,91 @@ async fn place_from(
     ))
 }
 
-/// A recovered split has no reviewed tree to rebuild an inventory-only tab
-/// from, and its stored anchor is not fenced by an incarnation: it fails
-/// closed until a fresh review re-observes the anchor.
+/// A split attempt without a recovery proof or a reviewed anchor cannot be
+/// placed: the pinned Core API has no expected-incarnation call, so a
+/// recovered split needs the frozen proof its card observed.
 fn recovered_split_caveat() -> String {
-    format!(
-        "a recovered split is not placed: {ANCHOR_CAVEAT}; submit a fresh review, which \
-         re-observes the anchor, instead"
-    )
+    format!("a recovered split needs its exact anchor proof: {ANCHOR_CAVEAT}")
+}
+
+/// The live identity a placement attempt proves fresh: the terminal being
+/// placed and, for a split, its target anchor. `prove` refreshes both.
+struct LiveTerminal {
+    facts: SessionFacts,
+    epoch: String,
+}
+
+/// All proofs one placement attempt carries. `prove` re-reads them at the
+/// start and after every conflict, so a CAS is never sent from a proof an
+/// earlier attempt saw.
+struct LiveProof<'a> {
+    terminal: LiveTerminal,
+    /// The exact reviewed split anchor, when this attempt is a split. Both
+    /// successful arms accept only a stored `SplitAnchor` with a nonzero
+    /// `created_ms` and pid, so the proof carries that identity itself.
+    anchor: Option<SplitAnchor>,
+    /// The immediate path's reviewed tree, when this invocation launched it.
+    fallback: Fallback<'a>,
+}
+
+/// Prove the live identities a placement stages, re-reading both on every
+/// CAS attempt:
+/// - the terminal being placed: exact address, `created_ms` and pid;
+/// - a split, the target: live at the proven address with `created_ms` and
+///   pid equal to what was reviewed (immediate path) or frozen (recovery).
+///
+/// The target is exactly the reviewed one; no other stored leaf substitutes,
+/// and an inventory-only tab stays a refusal in the guarded apply.
+async fn prove(client: &Client, proof: &mut LiveProof<'_>) -> Result<(), String> {
+    let record = read(client, &proof.terminal.facts.address)
+        .await
+        .ok_or_else(|| format!("{} is no longer on this core", proof.terminal.facts.address))?;
+    if !exact(
+        &record,
+        &proof.terminal.facts.request,
+        Some(&proof.terminal.facts),
+    ) {
+        return Err(format!(
+            "{} is not the accepted incarnation of this request",
+            proof.terminal.facts.address
+        ));
+    }
+    proof.terminal.epoch = epoch_of(&record);
+    let Some(anchor) = &proof.anchor else {
+        return Ok(());
+    };
+    // The reviewed identity is the one the review recorded, whether it came
+    // from the review card's proof or from the request's reviewed split
+    // anchor. Nothing is inferred after launch.
+    let target = anchor.address.clone();
+    let Some(live) = read(client, &target).await else {
+        return Err(format!(
+            "the split anchor {target} is no longer on this core"
+        ));
+    };
+    if live.address != target || live.state != "live" {
+        return Err(format!("the split anchor {target} is not live"));
+    }
+    if live.created_ms != anchor.created_ms || live.created_ms == 0 {
+        return Err(format!(
+            "the split anchor {target} was replaced since review ({} ms, not {} ms); \
+             review the placement again",
+            live.created_ms, anchor.created_ms
+        ));
+    }
+    // A live record's pid is part of its identity: without one the anchor is
+    // not a live incarnation, and with another one it is a replacement.
+    let Some(pid) = live.pid.filter(|pid| *pid > 0) else {
+        return Err(format!("the split anchor {target} has no live pid"));
+    };
+    if anchor.pid != pid {
+        return Err(format!(
+            "the split anchor {target} was replaced since review (pid {pid}, not {}); \
+             review the placement again",
+            anchor.pid
+        ));
+    }
+    Ok(())
 }
 
 /// Why one CAS attempt did not apply.
@@ -268,22 +453,24 @@ async fn placed(
     key: &str,
     placement: &Placement,
     observed: &SessionFacts,
-    epoch: &str,
-    fallback: Fallback<'_>,
+    proof: &mut LiveProof<'_>,
 ) -> Result<(super::Written, Recoverable), Refusal> {
     for attempt in 0..8 {
+        // The proofs are re-read on every attempt, including after a conflict:
+        // a terminal or anchor replaced between attempts refuses here, and the
+        // CAS is never sent from a proof an earlier attempt saw.
+        prove(client, proof).await.map_err(Refusal::Refused)?;
         let current = snapshot.version;
         let version = current
             .checked_add(1)
             .ok_or_else(|| Refusal::Refused("The layout document version is exhausted".into()))?;
         let (document, row) = prepare(
-            snapshot.document,
+            snapshot.document.clone(),
             version,
             key,
             placement,
             observed,
-            epoch,
-            fallback,
+            proof,
         )?;
         let value =
             serde_json::to_value(&document).map_err(|error| Refusal::Refused(error.to_string()))?;
@@ -362,8 +549,7 @@ fn prepare(
     key: &str,
     placement: &Placement,
     observed: &SessionFacts,
-    epoch: &str,
-    fallback: Fallback<'_>,
+    proof: &LiveProof<'_>,
 ) -> Result<(crate::structure::Document, Recoverable), Refusal> {
     let refusal = |reason: &str| Refusal::Refused(reason.to_owned());
     let mut records = ledger(&document).map_err(|error| Refusal::Refused(error.to_string()))?;
@@ -395,14 +581,28 @@ fn prepare(
             "The session's reviewed identity changed; the stored attempt stands",
         ));
     }
-    // A stored origin epoch must still match the live record's. A core that
+    // A stored origin epoch must still be the live record's. A core that
     // attaches no epoch stores none, so placement cannot prove the origin
     // then; that limitation is stated rather than replaced by a false stamp.
-    if !entry.epoch.is_empty() && entry.epoch != epoch {
+    if !entry.epoch.is_empty() && entry.epoch != proof.terminal.epoch {
         return Err(refusal(
             "The core restarted since the attempt, so the terminal it names may have been \
              replaced; the placement was not applied",
         ));
+    }
+    // A proven split needs the stored target to be exactly the proved
+    // anchor; a stored tree that disagrees refuses rather than splitting
+    // somewhere else, and an inventory-only tab is never rebuilt.
+    let split_target = entry.placement.as_ref().and_then(|p| p.split.as_ref());
+    match (split_target, &proof.anchor) {
+        (Some(split), Some(anchor)) if split.target == anchor.address => {}
+        (None, None) => {}
+        _ => {
+            return Err(refusal(
+                "The split anchor proof does not match the stored placement; the placement was \
+                 not applied",
+            ));
+        }
     }
     let Some(stored) = entry.placement.clone() else {
         return Err(refusal("This attempt has no reviewed placement to apply"));
@@ -424,15 +624,37 @@ fn prepare(
         ));
     }
     super::guarded_layout::vacant_slot(&document, &stored, key).map_err(Refusal::Refused)?;
-    if stored.split.is_some() && fallback.is_none() {
-        return Err(Refusal::Refused(
-            "A recovered placement has no reviewed split tree; it is not placed from the ledger \
-             alone"
-                .into(),
-        ));
+    match (&proof.anchor, &stored.split) {
+        // This invocation's own reviewed split: an inventory-only tab may use
+        // the reviewed tree, and the anchor incarnation and pid are the ones
+        // `prove` just verified on this attempt.
+        (Some(_), Some(_)) if proof.fallback.is_some() => {
+            super::guarded_layout::apply(&mut document, &stored, &observed.address, proof.fallback)
+                .map_err(Refusal::Refused)?;
+        }
+        // A recovered split has no reviewed tree: the stored canonical root
+        // plus the frozen anchor, never a tree rebuilt from inventory.
+        (Some(anchor), Some(_)) => super::guarded_layout::apply_proven_split(
+            &mut document,
+            &stored,
+            &observed.address,
+            &super::guarded_layout::ProvenAnchor {
+                address: &anchor.address,
+                created_ms: anchor.created_ms,
+                pid: anchor.pid,
+            },
+        )
+        .map_err(Refusal::Refused)?,
+        (None, None) => {
+            super::guarded_layout::apply(&mut document, &stored, &observed.address, None)
+                .map_err(Refusal::Refused)?;
+        }
+        _ => {
+            return Err(refusal(
+                "The split proof does not match the stored placement",
+            ));
+        }
     }
-    super::guarded_layout::apply(&mut document, &stored, &observed.address, fallback)
-        .map_err(Refusal::Refused)?;
     // The receipt repeats the verified reviewed and the version this write is
     // checked against; the acknowledgement must agree with it.
     let Some(entry) = records.get_mut(key) else {
@@ -448,7 +670,7 @@ fn prepare(
         created_ms: observed.created_ms,
         pid: observed.pid,
         version,
-        epoch: epoch.to_owned(),
+        epoch: proof.terminal.epoch.clone(),
     });
     entry.placement = Some(placed);
     let placed_row = entry.clone();
@@ -492,17 +714,18 @@ async fn unsettled(
             )),
             None,
         )),
-        Landed::Absent => {
-            let note = format!(
-                "created, not placed: {reason}; the placement write did not land. Reconcile this \
-                 attempt, do not retry it"
-            );
-            let mut answer = outcome(reviewed, SessionStatus::Unplaced(observed.clone()), None);
-            if let Outcome::Session(result) = &mut answer {
-                result.identity.note = note;
-            }
-            Ok(answer)
-        }
+        // No receipt now does not prove the write did not land: an uncertain
+        // `doc.set` may still commit after the read. Fence the question as
+        // `Unknown`, never report `Unplaced`, and never replay the write.
+        Landed::Absent => Ok(outcome(
+            reviewed,
+            SessionStatus::Unknown(format!(
+                "{reason}; no matching receipt was observed on the read-back, but the placement \
+                 write may still land. Track this attempt and reconcile it from the core; do not \
+                 replay the placement"
+            )),
+            None,
+        )),
     }
 }
 
