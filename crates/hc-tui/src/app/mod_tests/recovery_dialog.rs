@@ -566,7 +566,7 @@ fn workspace_document() -> Document {
     );
     let mut records = ledger();
     records[CREATED]["placement"] = workspace_split();
-    records[CREATED]["pid"] = json!(100);
+    records[CREATED]["pid"] = json!(200);
     document.extra.insert(LEDGER.into(), records);
     document
 }
@@ -766,7 +766,7 @@ fn workspace_t9() -> serde_json::Value {
     let mut term = testcore::minimal_terminal();
     term["address"] = json!("t9");
     term["created_ms"] = json!(900);
-    term["pid"] = json!(100);
+    term["pid"] = json!(200);
     term["state"] = json!("live");
     term["labels"] = json!({(WORKFLOW_LABEL): CREATED});
     term
@@ -791,11 +791,18 @@ fn assert_placement(call: &serde_json::Value) {
     assert_eq!(row["placement"]["split"], workspace_split()["split"]);
     assert_eq!(row["placement"]["space"], WORKSPACE_SPACE);
     assert_eq!(row["placement"]["tab"], WORKSPACE_TAB);
-    assert_eq!(row["placement"]["receipt"]["version"], 2);
-    assert_eq!(row["placement"]["receipt"]["address"], "t9");
+    let receipt = &row["placement"]["receipt"];
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(receipt["address"], "t9");
+    assert_eq!(receipt["created_ms"], 900);
+    assert_eq!(receipt["pid"], 200);
     let document = Document::decode(stored.clone()).expect("the placement document reads");
     let root = document.tabs[WORKSPACE_TAB].root.as_ref().unwrap();
-    assert_eq!(root.terminals(), ["ta", "t9"]);
+    use crate::structure::Tree;
+    assert_eq!(
+        root,
+        &Tree::split(Tree::pane("ta"), Tree::pane("t9"), false, 0.5)
+    );
 }
 
 #[tokio::test]
@@ -831,6 +838,10 @@ async fn generated_split_keys_render_whole_and_one_confirm_places_exactly_once()
     press_row_key(&mut app, 'p');
     draw_to(&mut app, 100, 30);
     app.on_key(press(Key::Char('y')), 100);
+    assert_eq!(
+        app.pending_actions, 1,
+        "one confirmation must queue one placement"
+    );
     assert!(app.navigator.is_none(), "the confirm kept the manager open");
     let mut core = tokio::time::timeout(testcore::DEADLINE, accepted.recv())
         .await
@@ -874,9 +885,16 @@ async fn generated_split_keys_render_whole_and_one_confirm_places_exactly_once()
     .await
     .expect("the store never settled");
     app.on_operation(result);
+    assert_eq!(
+        app.pending_actions, 0,
+        "the confirmed placement must settle"
+    );
     drop(app.operations.take());
     script.await.unwrap();
-    let notice = app.notice.expect("the placement reported its outcome");
+    let notice = app
+        .notice
+        .as_ref()
+        .expect("the placement reported its outcome");
     assert_eq!(
         (notice.title.as_str(), notice.body.as_str()),
         ("Session ready", "t9")

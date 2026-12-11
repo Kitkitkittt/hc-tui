@@ -16,7 +16,6 @@ use crate::structure::Document;
 use crate::testcore;
 use hc_vt::{Action as VtAction, Key, Mods};
 use ratatui::layout::Rect;
-use serde_json::json;
 
 fn press(key: Key) -> input::TerminalKey {
     term_key(key, Mods::NONE, VtAction::Press)

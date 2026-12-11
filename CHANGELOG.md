@@ -21,6 +21,8 @@ All notable changes to hc-tui are documented here. The format follows
   a replacement or switching the shared active pane during placement.
 - Recover an existing split by its original request only while the original
   anchor incarnation is live in the saved tab.
+- Wrap long workspace and tab IDs in placement reviews. Incomplete reviews
+  cannot be confirmed.
 - Default workspace, tab and split shortcuts use the guarded shell path.
   On Core versions without conditional attach, new managed shells are
   read-only; relayed creation and placement requiring promotion are blocked.

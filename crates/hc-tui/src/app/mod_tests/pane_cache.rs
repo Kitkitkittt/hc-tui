@@ -319,3 +319,105 @@ async fn an_evicted_screen_is_reopened_cold_with_history() {
     assert_eq!(cold_params.history, DEFAULT_ATTACH_HISTORY_LINES);
     drop(cold);
 }
+
+/// One opened wire's DATA up to its CLOSE; ack that CLOSE so the peer's
+/// detach returns. The peer waits for a CLOSE the product owes it from its
+/// own ordered drain, so the wait is positive, not a probe.
+async fn drain_to_close(mut core: testcore::FakeCore, channel: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    loop {
+        let frame = core.read_stream(channel).await;
+        match frame.kind {
+            Kind::Data => data.extend_from_slice(&frame.payload),
+            Kind::Close => {
+                core.send_stream(channel, Kind::Close, b"").await;
+                return data;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Exactly one `App::dispatch_input` paste lands on the painted Active t2
+/// wire, and every wire this fixture opens ends by CLOSE+ack with no close
+/// failure: the t1 Active wire the tab switch retires (its peer reads from
+/// the moment of the switch), the t1 observe-only wire, and the t2 Active
+/// wire `shutdown_panes` drains. Only opened wires are claimed — never a
+/// size lease this fixture does not create.
+#[tokio::test]
+async fn one_marker_on_the_active_wire_and_every_opened_wire_closes_clean() {
+    const MARKER: &[u8] = b"witness-marker";
+    let mut app = app_with(&["t1", "t2"]);
+    let mut requests = with_openers(&mut app);
+
+    // t1 focused and painted: the ordinary Active wire (channel 1).
+    visit(&mut app, "t1");
+    let (prior_core, prior_params) = next_attach(&mut app, &mut requests).await;
+    assert_eq!(prior_params.terminal, "t1");
+    assert!(!prior_params.observe, "the focused t1 wire is Active");
+    let mut prior_core = serve(prior_core, &prior_params, 1).await;
+    prior_core
+        .send_stream(1, Kind::Data, b"\x1b[?9001h$ ")
+        .await;
+    drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
+    // The tab switch parks this wire and unpark drains it: its peer reads
+    // concurrently from here, so the switch never waits on it.
+    let prior = tokio::spawn(drain_to_close(prior_core, 1));
+
+    // Leave t1 for t2: the observe-only t1 wire (2) and the t2 Active
+    // wire (3). Both paint, so the marker has a ready Active target.
+    visit(&mut app, "t2");
+    let (observer_core, observer_params) = next_attach(&mut app, &mut requests).await;
+    assert_eq!(observer_params.terminal, "t1");
+    assert!(
+        observer_params.observe,
+        "the cached t1 wire is observe-only"
+    );
+    let mut observer_core = serve(observer_core, &observer_params, 2).await;
+    let (t2_core, t2_params) = next_attach(&mut app, &mut requests).await;
+    assert_eq!(t2_params.terminal, "t2");
+    assert!(!t2_params.observe, "the focused t2 wire is Active");
+    let mut t2_core = serve(t2_core, &t2_params, 3).await;
+    t2_core.send_stream(3, Kind::Data, b"\x1b[?9001h$ ").await;
+    drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
+    observer_core
+        .send_stream(2, Kind::Data, b"\x1b[?9001lcached t1")
+        .await;
+    drive_until(&mut app, |app| {
+        app.observers.get("t1").is_some_and(|o| o.has_fresh_paint())
+    })
+    .await;
+
+    // The one marker input, on the painted Active t2 wire only.
+    app.dispatch_input(UiEvent::Paste(MARKER.to_vec()));
+
+    // The run loop's exit order: close the UI receiver, then shut down while
+    // both remaining peers are acking their CLOSE. The deadline bounds that
+    // positive wait; it is not an absence probe.
+    app.pane_rx.close();
+    let ((), observer, active) = timeout(testcore::DEADLINE, async {
+        tokio::join!(
+            app.shutdown_panes(),
+            drain_to_close(observer_core, 2),
+            drain_to_close(t2_core, 3),
+        )
+    })
+    .await
+    .expect("every opened wire answers CLOSE and shutdown returns");
+    let prior = timeout(testcore::DEADLINE, prior)
+        .await
+        .expect("the retired t1 wire answers CLOSE")
+        .expect("retired t1 peer");
+
+    assert_eq!(
+        app.failure(),
+        None,
+        "no opened wire failed its ordered close"
+    );
+    assert_eq!(
+        active, MARKER,
+        "the Active wire carries only the one marker"
+    );
+    assert!(observer.is_empty(), "the observe-only wire saw no marker");
+    assert!(prior.is_empty(), "the retired t1 wire saw no marker");
+}

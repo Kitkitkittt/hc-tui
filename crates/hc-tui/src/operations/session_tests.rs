@@ -1317,24 +1317,40 @@ async fn an_unacknowledged_unresolved_attempt_refuses_before_any_write() {
          "created_ms":900}}});
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
+        // The reviewed set is empty, and the launch proves it against the
+        // document: the exact label scan observes no live record, then the
+        // reservation's one read finds an unresolved attempt review never
+        // showed, so the apply refuses before any `doc.set`.
+        scan(&mut core, vec![]).await;
         let document = Doc::with(earlier);
-        // The reservation reads, refuses the unacknowledged attempt and
-        // sends nothing at all: the script ends after a bounded observation.
-        assert_eq!(
-            call_or_end(&mut core).await,
-            None,
+        readback_doc(&mut core, &document).await;
+        // Nothing may follow: the next frame on this connection is the
+        // store's own EOF, never a call. The deadline inside `try_read_frame`
+        // fails the test if the client stays connected instead.
+        assert!(
+            core.try_read_frame().await.is_none(),
             "nothing follows the refusal"
         );
     });
     store.submit(request(session())).unwrap();
-    let error = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
-    // The refusal names the exact ids that were not acknowledged.
-    assert!(error.contains("earlier-request"), "{error}");
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    // The refusal is a typed denial naming the exact unacknowledged attempt,
+    // not a transport failure and never a written reservation.
+    assert!(
+        matches!(&result.status, SessionStatus::Denied(reason)
+            if reason.contains("appeared after review") && reason.contains("earlier-request")),
+        "{}",
+        show(&result.status)
+    );
+    assert!(result.written.is_none(), "the refusal writes nothing");
+    // This store sends nothing more: its connection ends with it, so the EOF
+    // the script above waits for arrives now, not on a timer.
+    drop(store);
     server.await.unwrap();
 }
 
@@ -1347,35 +1363,21 @@ async fn an_attempt_that_appeared_after_review_blocks_the_reservation_without_a_
          "created_ms":800}}});
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
-        // Review saw an empty unresolved set, and the pre-flight still does;
-        // but the reservation's own CAS read finds an attempt that appeared
-        // after review, so consent for the empty set does not cover it.
-        let empty = Doc::new();
+        // `CreateSession` bypasses the preflight read, so the launch's first
+        // call is the exact label scan: it sees no live record. The
+        // reservation's own CAS read is where the attempt that appeared after
+        // review is found, so consent for the empty set does not cover it and
+        // the write is refused.
+        scan(&mut core, vec![]).await;
         let appeared = Doc::with(later);
-        let mut reads = 0usize;
-        loop {
-            let Some(call) = call_or_end(&mut core).await else {
-                break;
-            };
-            let method = call["method"].as_str().unwrap_or_default();
-            assert_ne!(method, "doc.set", "nothing is written");
-            assert_ne!(method, "terminal.run", "nothing is launched");
-            if method == "doc.get" {
-                reads += 1;
-                // Review and pre-flight see the empty store; the reservation's
-                // own CAS read already lists the attempt that appeared.
-                let seen = if reads >= 3 { &appeared } else { &empty };
-                core.reply(&call["id"], recorded(seen)).await;
-            } else {
-                assert_eq!(method, "terminal.list");
-                core.reply(
-                    &call["id"],
-                    json!({"terminals":[],"hidden_finished":0,"machines":[]}),
-                )
-                .await;
-            }
-        }
-        assert!(reads >= 3, "the reservation CAS read ran");
+        readback_doc(&mut core, &appeared).await;
+        // No second read, no write and no launch: this connection's next
+        // frame is its store's EOF. `try_read_frame`'s deadline fails the
+        // test if the client holds on.
+        assert!(
+            core.try_read_frame().await.is_none(),
+            "nothing follows the refusal"
+        );
     });
     store
         .submit(Request {
@@ -1387,14 +1389,22 @@ async fn an_attempt_that_appeared_after_review_blocks_the_reservation_without_a_
             },
         })
         .unwrap();
-    let error = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
-    assert!(error.contains("appeared after review"), "{error}");
-    assert!(error.contains("later-request"), "{error}");
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(
+        matches!(&result.status, SessionStatus::Denied(reason)
+            if reason.contains("appeared after review") && reason.contains("later-request")),
+        "{}",
+        show(&result.status)
+    );
+    assert!(result.written.is_none(), "the refusal writes nothing");
+    // This store sends nothing more: its connection ends with it, so the EOF
+    // the script above waits for arrives now, not on a timer.
+    drop(store);
     server.await.unwrap();
 }
 
@@ -1403,12 +1413,15 @@ async fn an_attempt_that_resolved_since_review_blocks_the_reservation_without_a_
     let (mut store, mut core) = store();
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
-        // Review acknowledged `earlier-request`; by the time this invocation
-        // reserves, the store no longer lists it as unresolved, so the set is
-        // no longer the reviewed one. Nothing at all follows the refusal.
-        assert_eq!(
-            call_or_end(&mut core).await,
-            None,
+        // Review acknowledged `earlier-request`; the scan observes no live
+        // record, and the store no longer lists the attempt as unresolved, so
+        // the reviewed set is not the live one and the write is refused.
+        scan(&mut core, vec![]).await;
+        let document = Doc::new();
+        readback_doc(&mut core, &document).await;
+        // Nothing follows the refusal on this connection but its EOF.
+        assert!(
+            core.try_read_frame().await.is_none(),
             "nothing follows the refusal"
         );
     });
@@ -1422,17 +1435,22 @@ async fn an_attempt_that_resolved_since_review_blocks_the_reservation_without_a_
             },
         })
         .unwrap();
-    let error = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
-    assert!(error.contains("finished since review"), "{error}");
-    assert!(error.contains("earlier-request"), "{error}");
-    server.await.unwrap();
+    let result = outcome(
+        tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(
+        matches!(&result.status, SessionStatus::Denied(reason)
+            if reason.contains("finished since review") && reason.contains("earlier-request")),
+        "{}",
+        show(&result.status)
+    );
+    assert!(result.written.is_none(), "the refusal writes nothing");
     // The refused reservation's EOF is this store's own end.
     drop(store);
+    server.await.unwrap();
 }
 
 /// The claim CAS read returns this request's record with another claimant.
