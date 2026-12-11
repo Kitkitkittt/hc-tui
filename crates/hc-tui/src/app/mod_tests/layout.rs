@@ -204,3 +204,66 @@ async fn shared_focus_follows_exact_revision_once_and_never_by_document_version(
         "a newer unrelated publication never replays the same revision"
     );
 }
+
+// Opposite-edge resize uses the existing split even with no left neighbor.
+#[tokio::test]
+async fn classic_side_by_side_resize_left_writes_the_shrunk_ratio() {
+    use crate::{input::KeybindAction, structure::Tree, testcore};
+    use hc_vt::{Action, Key, Mods};
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    app.view.core.as_mut().unwrap().id = "core-fake-1".into();
+    pending(&mut app);
+    app.area = (120, 40);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    let tab = app.projection.snapshot.focused_tab_id.as_ref().unwrap();
+    let tab_key = crate::project::layout_key(None, tab);
+    let split = |ratio| Tree::split(Tree::pane("t1"), Tree::pane("t2"), false, ratio);
+    let saved = json!({"schema": 1, "tabs": {(tab_key.as_str()): {"root": split(0.5)}}});
+    let doc_key = super::super::shared::key();
+    app.view.documents_mut().insert(
+        doc_key.clone(),
+        Arc::new(Document {
+            value: saved.clone(),
+            version: 1,
+            ..Default::default()
+        }),
+    );
+    app.reconcile_published_view();
+
+    let (accepted, mut rx) = mpsc::channel(4);
+    let (rpc, _) = testcore::openers(accepted);
+    app.set_operations(rpc);
+    let server = tokio::spawn(async move {
+        let mut core = rx.recv().await.unwrap();
+        core.read_hello().await;
+        core.answer_hello(true, &["doc.get", "doc.set"], &[]).await;
+        let read = core.read_request().await;
+        assert_eq!(read["method"], "doc.get");
+        core.reply(&read["id"], json!({"value": saved, "version": 1}))
+            .await;
+        let write = core.read_request().await;
+        assert_eq!(write["method"], "doc.set");
+        assert_eq!(write["params"]["version"], 1);
+        core.reply(&write["id"], json!({"version": 2})).await;
+    });
+
+    app.on_action(KeybindAction::EnterResizeMode, 120);
+    app.on_input(
+        UiEvent::Key(term_key(Key::Left, Mods::NONE, Action::Press)),
+        120,
+    );
+    let result = tokio::time::timeout(
+        testcore::DEADLINE,
+        App::operation_result(&mut app.operations),
+    )
+    .await
+    .expect("resize-left submits a layout edit even at the outer edge");
+    app.on_operation(result);
+
+    let persisted = &app.view.documents[&doc_key];
+    assert_eq!(persisted.version, 2);
+    let layout = crate::structure::Document::decode_ref(&persisted.value).unwrap();
+    assert_eq!(layout.tabs[&tab_key].root, Some(split(0.45)));
+    server.await.unwrap();
+}

@@ -40,7 +40,8 @@ impl App {
             _ => None,
         };
         let area = super::pane_geometry::shell_layout(self, self.area.0, self.area.1).pane_surface;
-        let neighbour = direction.and_then(|direction| {
+        let neighbour = || {
+            let direction = direction?;
             if self.effective_zoom().is_some() {
                 return None;
             }
@@ -53,7 +54,7 @@ impl App {
             let focused = panes.iter().find(|pane| pane.is_focused)?;
             let id = crate::layout::find_in_direction(focused, direction, &panes)?;
             ids.get(&id).cloned()
-        });
+        };
         match action {
             A::SwitchTab(index) => {
                 if let Some(tab) = tabs.get(index) {
@@ -180,6 +181,7 @@ impl App {
                 }
             }
             A::FocusPaneLeft | A::FocusPaneDown | A::FocusPaneUp | A::FocusPaneRight => {
+                let neighbour = neighbour();
                 if neighbour.is_some() {
                     self.focused = neighbour;
                 }
@@ -187,14 +189,22 @@ impl App {
             A::SwapPaneLeft | A::SwapPaneDown | A::SwapPaneUp | A::SwapPaneRight
                 if presented.is_some_and(|tab| tab.presentation.is_none()) =>
             {
-                if let (Some(first), Some(second)) = (focus, neighbour) {
+                if let (Some(second), Some(first)) = (neighbour(), focus) {
                     self.edit_layout(Change::Swap { first, second });
                 }
             }
             A::ResizePaneLeft | A::ResizePaneDown | A::ResizePaneUp | A::ResizePaneRight
-                if neighbour.is_some()
-                    && presented.is_some_and(|tab| tab.presentation.is_none()) =>
+                if self.effective_zoom().is_none()
+                    && presented.is_some_and(|tab| {
+                        tab.presentation.is_none()
+                            && matches!(
+                                tab.root.as_ref(),
+                                Some(crate::structure::Tree::Split { .. })
+                            )
+                    }) =>
             {
+                // The resize engine can use the opposite edge even when
+                // there is no pane in the requested direction.
                 if let (Some(terminal), Some(direction)) = (focus, direction) {
                     self.edit_layout(Change::Resize {
                         terminal,
