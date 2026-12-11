@@ -2589,23 +2589,18 @@ async fn a_recovered_new_tab_places_from_the_ledger_without_a_launch() {
     };
     let server = tokio::spawn(async move {
         hello(&mut core, METHODS).await;
-        let document = Doc::with(stored_doc);
-        // The recorded exact terminal reads back at its stored incarnation
-        // under the same origin epoch the attempt retained.
+        let mut document = Doc::with(stored_doc);
+        placement_snapshot(&mut core, &document).await;
         let get = next(&mut core, "terminal.get").await;
         assert_eq!(get["params"]["terminal"], "t9");
         core.reply(&get["id"], in_epoch(created("t9", 900), "epoch-1"))
             .await;
-        placement_snapshot(&mut core, &document).await;
-        let get = next(&mut core, "terminal.get").await;
-        core.reply(&get["id"], in_epoch(created("t9", 900), "epoch-1"))
-            .await;
         let place = next_write(&mut core, &document).await;
         assert_eq!(stored(&place), [(Stage::Placed, Some("t9".into()))]);
-        // The one CAS reply is acknowledged, so the write is confirmed and
-        // the caller may report Ready; the task simply ends here, and any
-        // `terminal.run` would fail it.
+        // The CAS acknowledges the exact version. After it settles the
+        // caller drops the store, so a replay would arrive instead of EOF.
         land_write(&mut core, &mut document, &place).await;
+        assert!(core.try_read_frame().await.is_none());
     });
     store
         .submit(Request {
@@ -2628,6 +2623,7 @@ async fn a_recovered_new_tab_places_from_the_ledger_without_a_launch() {
         result.written.is_some(),
         "the confirmed document is published"
     );
+    drop(store);
     server.await.unwrap();
 }
 
