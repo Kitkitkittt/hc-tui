@@ -7,10 +7,11 @@ Read `docs/requirements.md` and `docs/plan.md` first. Work on one milestone task
 - **Small commits** with Conventional Commit subjects (`feat(sidebar): …`, `fix(proto): …`), each
   with its tests.
 - **Commit messages:** omit Devin generation notices and Devin `Co-Authored-By` trailers.
-- **Before every commit**, all three must pass:
+- **Before merging a code change**, all three must pass on the exact candidate in the appropriate toolchain (normally run before committing):
   - `cargo fmt --check`
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
+- Owner-managed source-only workflow: when an authorized editor lacks the Rust/Zig toolchain, it may prepare a clearly unverified isolated candidate commit and draft PR to run the repository's existing CI. Read back exact-head fmt, clippy, full tests and applicable scratch-Core integration before qualified merge. Missing/failed checks block the code merge, not source preparation. Documentation-only policy changes do not imply code/runtime tests. No Fabric reservation is needed for direct GitHub source preparation or repository CI. Never use this path to run a held Fabric workload or build Rust/Zig on the operator laptop.
 - **Never touch real hc sessions.** Tests and manual runs use a scratch session with temporary XDG
   directories (see `docs/plan.md` › Testing rules). Do not connect to `default` or any named
   session that you did not create.
