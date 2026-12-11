@@ -28,10 +28,10 @@ official `hc`, never as an error. See [core compatibility](docs/compatibility.md
   off: it must not hide inside a feature.
 - When pull requests depend on each other, say the order in their descriptions.
 - There is no size limit, but a pull request that mixes purposes will be asked to split.
-- Keep commits small. Each commit builds and passes its tests ([AGENTS.md](AGENTS.md)).
+- Keep commits small. Each qualified code change builds and passes its tests ([AGENTS.md](AGENTS.md)); an explicitly unverified draft candidate may use existing CI when the editor lacks the toolchain.
 - Tests move with the change. Never delete tests to make a pull request smaller.
 
-## Before you open it
+## Before merging (normally before opening a PR)
 
 - These must pass: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. CI also runs
   macOS and the integration suite against a real `hc` built from source.
