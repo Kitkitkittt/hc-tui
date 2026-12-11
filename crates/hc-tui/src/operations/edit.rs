@@ -230,6 +230,7 @@ impl Edit {
                 tab.zoomed = (!armed).then(|| terminal.clone());
                 focus = Some(terminal.clone());
             }
+            Change::Name(name) => tab.name = Some(name.clone()),
             Change::NewTab { terminal, name } => {
                 let (single, mapping) = Tree::pane(terminal).layout(Some(terminal));
                 layout = single;

@@ -2,13 +2,13 @@
 //! synthetic watched ledger: unresolved reservations, created attempts and
 //! bounded placed receipts are listed honestly, unknown coverage is never an
 //! empty list, and every action is pressed only and comes from the record's
-//! own stored stage. Nothing here opens an RPC connection, so any dispatch is
-//! observed at the operation boundary instead of a live Core.
+//! own stored stage. The generated-key recovery test also drives the real
+//! operation store against a scripted Core connection.
 use super::*;
 use crate::app::input::{MouseButton, MouseEventKind};
 use crate::chrome::navigator::{NavigatorTarget, RecoveryOffer};
 use crate::input::KeybindAction as A;
-use crate::operations::session::{LEDGER, Route};
+use crate::operations::session::{LEDGER, Route, WORKFLOW_LABEL};
 use crate::structure::Document;
 use crate::testcore;
 use hc_vt::{Action, Key, Mods};
@@ -237,9 +237,15 @@ fn placed_receipt_card_is_read_only_and_escape_returns_to_the_list() {
     assert_eq!(receipt.address, "t3");
     assert_eq!(receipt.created_ms, 300);
     assert_eq!(receipt.version, Some(7));
+    // The receipt's canonical keys are its exact material fields, named like a
+    // review's, so a reader can compare it with the placement it records.
+    assert_eq!(receipt.space.as_deref(), Some("0:/space:1:work"));
+    assert_eq!(receipt.tab.as_deref(), Some("0:/space:1:work/tab:1:tab"));
     let whole = screen(&mut app);
     assert!(whole.contains("Read-only"), "{whole}");
     assert!(whole.contains(PLACED), "{whole}");
+    assert!(whole.contains("Space 0:/space:1:work"), "{whole}");
+    assert!(whole.contains("Tab 0:/space:1:work/tab:1:tab"), "{whole}");
     // No key on the receipt can dispatch, and Escape only closes the card.
     app.on_key(press(Key::Char('s')), 100);
     app.on_key(press(Key::Char('p')), 100);
@@ -524,6 +530,91 @@ fn placing_app() -> App {
     manager_app_over(document)
 }
 
+/// A locally created workspace's two canonical keys, exactly as
+/// `app::creation` mints them from `opaque_id`'s 16 random bytes (32 hex):
+/// `space:<len>:<32 hex>`, then `<space>/tab:<len>:<32 hex>`, each behind
+/// `layout_key(None, …)` for a local (machine-less) document. Fixed, not
+/// random: every width here is one a real creation produces.
+const WORKSPACE_SPACE: &str = "0:/space:32:11111111111111111111111111111111";
+const WORKSPACE_TAB: &str =
+    "0:/space:32:11111111111111111111111111111111/tab:32:22222222222222222222222222222222";
+
+/// The reviewed split on the live `ta` at its exact incarnation, at those
+/// generated canonical keys.
+fn workspace_split() -> serde_json::Value {
+    json!({
+        "tab": WORKSPACE_TAB,
+        "space": WORKSPACE_SPACE,
+        "split": {
+            "target": "ta",
+            "vertical": false,
+            "anchor": { "address": "ta", "created_ms": 700, "pid": 100 },
+        },
+    })
+}
+
+/// The reviewed ledger over an owned document whose generated tab holds `ta`
+/// as the one reviewed attempt `CREATED`.
+fn workspace_document() -> Document {
+    let mut document = owned_document(ledger());
+    document.tabs.insert(
+        WORKSPACE_TAB.into(),
+        crate::structure::TabLayout {
+            root: Some(crate::structure::Tree::pane("ta")),
+            ..Default::default()
+        },
+    );
+    let mut records = ledger();
+    records[CREATED]["placement"] = workspace_split();
+    records[CREATED]["pid"] = json!(100);
+    document.extra.insert(LEDGER.into(), records);
+    document
+}
+
+/// `ta` live at the exact incarnation the reviewed split anchor froze.
+fn workspace_terminal() -> hc_proto::terminal::Terminal {
+    let mut anchor = crate::sidebar::fixture::term("ta");
+    anchor.created_ms = 700;
+    anchor.pid = Some(100);
+    anchor
+}
+
+/// An app over `document` with `ta` live and no RPC accepted yet.
+fn workspace_app(document: Document) -> App {
+    let mut app = app_with_terms(vec![workspace_terminal()]);
+    pending(&mut app);
+    app.focused = None;
+    app.view.core.as_mut().unwrap().id = CORE.into();
+    insert_document(&mut app, serde_json::to_value(&document).unwrap());
+    app
+}
+
+/// Read a generated ASCII key from the drawn cells, including the continuation
+/// rows aligned with the start of the value.
+fn drawn_field(frame: &TestBackend, rect: ratatui::layout::Rect, label: &str) -> String {
+    let rows = (rect.y..rect.bottom()).map(|y| {
+        (rect.x..rect.right())
+            .map(|x| frame.buffer()[(x, y)].symbol())
+            .collect::<String>()
+    });
+    let margin = " ".repeat(label.len());
+    let mut value = None::<String>;
+    for row in rows {
+        if let Some(out) = value.as_mut() {
+            let Some(rest) = row.strip_prefix(margin.as_str()) else {
+                break;
+            };
+            if rest.starts_with(' ') || rest.is_empty() {
+                break;
+            }
+            out.push_str(rest.trim_end());
+        } else if let Some(first) = row.strip_prefix(label) {
+            value = Some(first.trim_end().to_owned());
+        }
+    }
+    value.expect("the field is drawn")
+}
+
 /// Open the placement review on the created attempt with `p`, then draw so the
 /// card's real fit is recorded in the hit report.
 fn open_placement_review(app: &mut App) {
@@ -668,6 +759,128 @@ fn a_card_completeness_gate_rejects_a_line_wider_than_the_card() {
     assert_eq!(card_fit(&lines, 40, 4), CardFit::Complete);
     assert_eq!(card_fit(&lines, 40, 1), CardFit::Truncated);
     assert_eq!(card_fit(&lines, 6, 4), CardFit::Truncated);
+}
+
+/// The created terminal `t9` at its stored incarnation.
+fn workspace_t9() -> serde_json::Value {
+    let mut term = testcore::minimal_terminal();
+    term["address"] = json!("t9");
+    term["created_ms"] = json!(900);
+    term["pid"] = json!(100);
+    term["state"] = json!("live");
+    term["labels"] = json!({(WORKFLOW_LABEL): CREATED});
+    term
+}
+
+/// The split anchor `ta` at the exact incarnation the reviewed plan froze:
+/// `created_ms` 700, pid 100, and never anything else.
+fn workspace_ta() -> serde_json::Value {
+    let mut term = testcore::minimal_terminal();
+    term["address"] = json!("ta");
+    term["created_ms"] = json!(700);
+    term["pid"] = json!(100);
+    term["state"] = json!("live");
+    term
+}
+
+fn assert_placement(call: &serde_json::Value) {
+    assert_eq!(call["params"]["version"], 1);
+    let stored = &call["params"]["value"];
+    let row = &stored[LEDGER][CREATED];
+    assert_eq!(row["stage"], "placed");
+    assert_eq!(row["placement"]["split"], workspace_split()["split"]);
+    assert_eq!(row["placement"]["space"], WORKSPACE_SPACE);
+    assert_eq!(row["placement"]["tab"], WORKSPACE_TAB);
+    assert_eq!(row["placement"]["receipt"]["version"], 2);
+    assert_eq!(row["placement"]["receipt"]["address"], "t9");
+    let document = Document::decode(stored.clone()).expect("the placement document reads");
+    let root = document.tabs[WORKSPACE_TAB].root.as_ref().unwrap();
+    assert_eq!(root.terminals(), ["ta", "t9"]);
+}
+
+#[tokio::test]
+async fn generated_split_keys_render_whole_and_one_confirm_places_exactly_once() {
+    use crate::chrome::navigator::CardFit;
+
+    let mut app = workspace_app(workspace_document());
+    let mut accepted = operations(&mut app);
+    open_placement_review(&mut app);
+    assert_eq!(app.pending_actions, 0, "disclosure sent an action");
+
+    // Read both generated keys in a standard capped popup and in a tall,
+    // narrow popup that wraps even the shorter key.
+    for (width, height) in [(140, 30), (44, 40)] {
+        let frame = draw_to(&mut app, width, height);
+        let card = app.navigator_hits.card.expect("placement card drawn");
+        assert_eq!(card.fit, CardFit::Complete);
+        assert_eq!(drawn_field(&frame, card.rect, " Space "), WORKSPACE_SPACE);
+        assert_eq!(drawn_field(&frame, card.rect, " Tab "), WORKSPACE_TAB);
+    }
+
+    // A short card is incomplete; `y` must refuse and require a new `p`.
+    draw_to(&mut app, 100, 12);
+    assert_eq!(
+        app.navigator_hits.card.expect("short card").fit,
+        CardFit::Truncated
+    );
+    app.on_key(press(Key::Char('y')), 100);
+    assert_eq!(app.pending_actions, 0, "a truncated card confirmed");
+    assert!(accepted.try_recv().is_err());
+    assert!(app.navigator.as_ref().unwrap().receipt.is_none());
+
+    press_row_key(&mut app, 'p');
+    draw_to(&mut app, 100, 30);
+    app.on_key(press(Key::Char('y')), 100);
+    assert!(app.navigator.is_none(), "the confirm kept the manager open");
+    let mut core = tokio::time::timeout(testcore::DEADLINE, accepted.recv())
+        .await
+        .expect("the placement never reached the core")
+        .expect("the RPC opener closed");
+    let script = tokio::spawn(async move {
+        let hello = core.read_hello().await;
+        assert_eq!(hello["method"], "hello");
+        core.answer_hello(
+            true,
+            &["doc.get", "doc.set", "terminal.get", "terminal.run"],
+            &[],
+        )
+        .await;
+        let read = core.read_request().await;
+        assert_eq!(read["method"], "doc.get");
+        core.reply(
+            &read["id"],
+            json!({"value": workspace_document(), "version": 1}),
+        )
+        .await;
+        for (address, terminal) in [("t9", workspace_t9()), ("ta", workspace_ta())] {
+            let get = core.read_request().await;
+            assert_eq!(get["method"], "terminal.get");
+            assert_eq!(get["params"]["terminal"], address);
+            core.reply(&get["id"], terminal).await;
+        }
+        let write = core.read_request().await;
+        assert_eq!(write["method"], "doc.set");
+        assert_placement(&write);
+        core.reply(&write["id"], json!({"version": 2})).await;
+        assert!(
+            core.try_read_frame().await.is_none(),
+            "placement sent an extra frame"
+        );
+    });
+    let result = tokio::time::timeout(
+        testcore::DEADLINE,
+        App::operation_result(&mut app.operations),
+    )
+    .await
+    .expect("the store never settled");
+    app.on_operation(result);
+    drop(app.operations.take());
+    script.await.unwrap();
+    let notice = app.notice.expect("the placement reported its outcome");
+    assert_eq!(
+        (notice.title.as_str(), notice.body.as_str()),
+        ("Session ready", "t9")
+    );
 }
 
 #[test]
@@ -871,7 +1084,7 @@ fn an_unreadable_ledger_leaves_the_finished_history_unknown_not_empty() {
         "core": CORE, "route": Route::Local, "request": RETIRED,
         "stage": "notdispatched", "cwd": "/home/user/proj", "argv": [],
     });
-    let mut app = manager_app(ledger);
+    let mut app = manager_app(ledger.clone());
     let route = crate::app::recovery_dialog::current_route(&app.view).unwrap();
     assert_eq!(
         crate::app::recovery_dialog::scoped_retired(&app.view, &route)

@@ -647,19 +647,6 @@ async fn labelled(client: &Client, label: &str, value: &str) -> Vec<hc_proto::te
     terminals
 }
 
-/// `terminal.read` for one terminal — just the text.
-async fn read_text(client: &Client, terminal: &str) -> String {
-    client
-        .terminal_read(ReadParams {
-            terminal: terminal.into(),
-            lines: 50,
-            caller: None,
-        })
-        .await
-        .expect("terminal.read")
-        .text
-}
-
 /// `prefix+q`, then wait for the child to exit and assert its modes came
 /// back. Every detach in this suite goes through this one definition.
 async fn detach(tui: &mut Tui) {
@@ -693,8 +680,32 @@ async fn detach(tui: &mut Tui) {
     );
 }
 
-/// Send `keys` once after the caller has observed pane readiness. Wait for
-/// the shell-generated `needle` on any exact Core address in `names`.
+/// One read of `name`: its text and the core's own completeness flag.
+async fn read_complete(client: &Client, name: &str) -> (String, bool) {
+    let read = client
+        .terminal_read(ReadParams {
+            terminal: name.into(),
+            lines: 50,
+            caller: None,
+        })
+        .await
+        .expect("terminal.read");
+    (read.text, read.complete)
+}
+
+/// Send `keys` once after the caller has observed pane readiness and wait
+/// for the shell's own completion: `needle`, then `trail` on the next line,
+/// in program order, in exactly one of `names`, once each, in a read the core
+/// reports complete. The command the caller builds must print both words from
+/// separate arguments, so neither appears in the shell's echo of it.
+///
+/// The pump runs inside the wait, since the pane's output is the TUI's own
+/// PTY traffic and stalls when it is not drained. Afterwards every name is
+/// re-read once: still one occurrence in the holder and none in the others.
+/// That second read is the extent of the absence claim - `terminal.read`
+/// answers each terminal's current screen on demand, with no cross-terminal
+/// ordering, so a write that reaches another terminal after it is not
+/// excluded.
 async fn type_until_read(
     tui: &Tui,
     vt: &mut Vt,
@@ -702,22 +713,69 @@ async fn type_until_read(
     names: &[&str],
     keys: &[u8],
     needle: &str,
+    trail: &str,
 ) -> String {
     tui.type_keys(keys);
     let deadline = Instant::now() + DEADLINE;
-    loop {
+    let only = loop {
         tui.pump(vt);
+        let mut texts = Vec::with_capacity(names.len());
         for name in names {
-            if read_text(client, name).await.contains(needle) {
-                return (*name).to_owned();
-            }
+            texts.push(read_complete(client, name).await);
+        }
+        let needles = texts
+            .iter()
+            .map(|(text, _)| text.matches(needle).count())
+            .collect::<Vec<_>>();
+        let trails = texts
+            .iter()
+            .map(|(text, _)| text.matches(trail).count())
+            .collect::<Vec<_>>();
+        let holders = (0..needles.len())
+            .filter(|at| needles[*at] > 0)
+            .collect::<Vec<_>>();
+        let trail_holders = (0..trails.len())
+            .filter(|at| trails[*at] > 0)
+            .collect::<Vec<_>>();
+        if let ([only], [trail_only]) = (holders.as_slice(), trail_holders.as_slice()) {
+            assert_eq!(only, trail_only, "{needle:?} and {trail:?} disagree");
+            assert!(
+                texts[*only].1,
+                "the reading of {} was not complete",
+                names[*only]
+            );
+            assert_eq!(
+                needles[*only], 1,
+                "{needle:?} reached {} twice",
+                names[*only]
+            );
+            assert_eq!(trails[*only], 1, "{trail:?} was written twice");
+            let text = &texts[*only].0;
+            assert!(
+                text.find(needle)
+                    .zip(text.find(trail))
+                    .is_some_and(|(line, done)| line < done),
+                "the completion word {trail:?} was not written after {needle:?}"
+            );
+            break *only;
         }
         assert!(
             Instant::now() < deadline,
-            "typed marker {needle:?} never reached any terminal"
+            "typed marker {needle:?} never completed in exactly one of {names:?}; counts: {needles:?}"
         );
         tokio::time::sleep(POLL).await;
+    };
+    for (at, name) in names.iter().enumerate() {
+        let (text, complete) = read_complete(client, name).await;
+        assert!(complete, "the re-read of {name} was not complete");
+        let expected = usize::from(at == only);
+        assert_eq!(
+            (text.matches(needle).count(), text.matches(trail).count()),
+            (expected, expected),
+            "{name} changed between the completion read and its re-read"
+        );
     }
+    names[only].to_owned()
 }
 
 #[tokio::test]
@@ -771,8 +829,9 @@ async fn real_core_smoke() {
         &mut vt,
         &client,
         &addresses,
-        b"printf '%s%s\\n' AAA 1\r",
+        b"printf '%s%s\\n%s%s\\n' AAA 1 tail One\r",
         "AAA1",
+        "tailOne",
     )
     .await;
     let second = if first == a { &b } else { &a };
@@ -803,8 +862,9 @@ async fn real_core_smoke() {
         &mut vt,
         &client,
         &addresses,
-        b"printf '%s%s\\n' BBB 2\r",
+        b"printf '%s%s\\n%s%s\\n' BBB 2 tail Two\r",
         "BBB2",
+        "tailTwo",
     )
     .await;
     assert_eq!(

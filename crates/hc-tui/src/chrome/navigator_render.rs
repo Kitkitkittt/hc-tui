@@ -438,33 +438,36 @@ pub(crate) fn render_navigator_overlay_with_shadow(
     }
     // An open card draws over the list: a read-only placed receipt, or a
     // placement review whose confirm only applies the disclosed record.
-    // Escape dismisses it before the manager closes.
+    // Escape dismisses it before the manager closes. Its exact fields are laid
+    // out to the body width it is given, so a key that is wide (a canonical
+    // space/tab id) wraps whole instead of being cut at the card's edge.
     let mut card = None;
-    if let Some(card_lines) = n.card_lines() {
+    if let Some(layout) = n.card_lines_within(i.width) {
         // The rectangle is the popup actually drawn, so a card that had to
         // hide a line is visible as such and can never be confirmed.
+        let rows = i.height.saturating_sub(5);
+        let card_style = Style::default().fg(p.text).bg(bg);
+        for y in i.y + 2..i.y + 2 + rows {
+            for x in i.x..i.right() {
+                let cell = &mut b[(x, y)];
+                cell.reset();
+                cell.set_style(card_style);
+            }
+        }
+        let lines = layout.lines;
         let rect = Rect::new(
             i.x,
             i.y + 2,
             i.width,
-            u16::try_from(card_lines.lines.len())
-                .unwrap_or(u16::MAX)
-                .min(i.height.saturating_sub(5)),
+            u16::try_from(lines.len()).unwrap_or(u16::MAX).min(rows),
         );
-        let fit = crate::chrome::navigator::card_fit(&card_lines.lines, rect.width, rect.height);
-        for (offset, line) in card_lines.lines.iter().enumerate() {
+        let fit = crate::chrome::navigator::card_fit(&lines, rect.width, rect.height);
+        for (offset, line) in lines.iter().enumerate() {
             let y = rect.y + offset as u16;
             if offset as u16 >= rect.height || y >= i.bottom().saturating_sub(1) {
                 break;
             }
-            put_text(
-                b,
-                rect.x,
-                y,
-                rect.width,
-                line,
-                Style::default().fg(p.text).bg(bg),
-            );
+            put_text(b, rect.x, y, rect.width, line, card_style);
         }
         if fit == CardFit::Truncated {
             // A hidden field is stated in the header row, so it is never
@@ -480,7 +483,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         }
         card = Some(DrawnCard {
             rect,
-            confirm_key: card_lines.confirm_key,
+            confirm_key: layout.confirm_key,
             fit,
         });
     }

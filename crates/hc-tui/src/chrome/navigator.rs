@@ -9,8 +9,11 @@
 
 use std::collections::HashMap;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::snapshot::{ClientEndpointId, ClientEndpointStatus, ClientShellEndpoint};
 use super::status::AgentStatus;
+use super::text::display_width;
 use super::text_editor::TextEditor;
 use crate::operations::session::{Finished, Placement, Recoverable, Route, SplitAnchor, Stage};
 
@@ -86,9 +89,10 @@ pub(crate) struct ReceiptView {
     pub(crate) address: String,
     pub(crate) created_ms: u64,
     pub(crate) pid: Option<u32>,
-    /// The exact stored placement, in words, and the document version it was
-    /// confirmed at when the record carries one.
-    pub(crate) placement: String,
+    /// The reviewed placement shape and its exact canonical destination.
+    placement: String,
+    pub(crate) space: Option<String>,
+    pub(crate) tab: Option<String>,
     pub(crate) version: Option<u64>,
     /// Only a split review carries the exact watched anchor it disclosed.
     pub(crate) anchor: Option<SplitAnchor>,
@@ -140,6 +144,12 @@ impl ReceiptView {
             (Some(Finished::NotDispatched), None) => "no terminal · not dispatched".into(),
             _ => "no recorded address".into(),
         };
+        // A retirement has no placement at all; an unresolved attempt keeps
+        // its exact reviewed keys for a review, and a placed one its receipt.
+        let reviewed = match disposition {
+            Some(Finished::NotDispatched) => None,
+            _ => record.placement(),
+        };
         Self {
             core: record.core().to_owned(),
             request: record.request().to_owned(),
@@ -149,10 +159,9 @@ impl ReceiptView {
                 .map(|facts| facts.created_ms)
                 .unwrap_or_default(),
             pid: facts.as_ref().and_then(|facts| facts.pid),
-            placement: match disposition {
-                Some(Finished::NotDispatched) => "none: retired before dispatch".into(),
-                _ => placement_label(record.placement()),
-            },
+            placement: placement_label(reviewed),
+            space: reviewed.map(|placement| placement.space.clone()),
+            tab: reviewed.map(|placement| placement.tab.clone()),
             version,
             anchor,
             confirm_place,
@@ -161,13 +170,11 @@ impl ReceiptView {
     }
 }
 
-/// The reviewed placement, in words: its canonical space and tab and the
-/// shape that was reviewed. Never a newly derived target.
-pub(crate) fn placement_label(placement: Option<&Placement>) -> String {
+fn placement_label(placement: Option<&Placement>) -> String {
     let Some(placement) = placement else {
-        return "no reviewed placement".into();
+        return "none recorded".into();
     };
-    let shape = match (&placement.split, &placement.new_tab) {
+    match (&placement.split, &placement.new_tab) {
         (Some(split), _) => format!(
             "{} split {}",
             if split.vertical {
@@ -180,8 +187,7 @@ pub(crate) fn placement_label(placement: Option<&Placement>) -> String {
         (_, Some(tab)) if tab.name.is_empty() => "new tab".into(),
         (_, Some(tab)) => format!("new tab {:?}", tab.name),
         _ => "no placement shape".into(),
-    };
-    format!("{shape} in {} / {}", placement.space, placement.tab)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,17 +282,20 @@ pub(crate) struct CardLines {
 }
 
 impl NavigatorState {
-    /// The exact card the current state would draw, or `None` when no card is
-    /// open. Empty of geometry: the fit is measured by the caller.
-    pub(crate) fn card_lines(&self) -> Option<CardLines> {
+    /// The card laid out for a body `width` cells wide: every exact field is
+    /// appended through [`push_line`] and wrapped to that width, so a key
+    /// wider than the card is shown whole over several lines instead of
+    /// being cut. A card's confirm applies only the payload the review
+    /// retained, so widening the window never changes what `y` would send.
+    pub(crate) fn card_lines_within(&self, width: u16) -> Option<CardLines> {
         let receipt = self.receipt.as_deref()?;
         if receipt.confirm_place {
             // Only a retained reviewed record can produce a confirm card.
             self.reviewed.as_deref()?;
-            // The created terminal this confirm applies, named field by
-            // field: its address, creation time and pid, the record's own and
-            // never the anchor's. A field the record lacks is shown as absent
-            // rather than inherited from the live watch.
+            // The created terminal this confirm applies, named field by field:
+            // its address, creation time and pid, the record's own and never
+            // the anchor's. A field the record lacks is shown as absent rather
+            // than inherited from the live watch.
             let created_pid = match receipt.pid {
                 Some(pid) => pid.to_string(),
                 None => "none".into(),
@@ -295,73 +304,152 @@ impl NavigatorState {
                 0 => "none".to_owned(),
                 ms => format!("{ms} ms"),
             };
-            let mut lines = vec![
-                " Confirm stored placement?".to_owned(),
-                format!(" Core {}", crate::sidebar::text::clean(&receipt.core)),
-                format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
-                format!(
-                    " Created address {}",
-                    crate::sidebar::text::clean(&receipt.address)
-                ),
-                format!(" Created at {created_ms} · pid {created_pid}"),
-                format!(" Placement {}", receipt.placement),
-            ];
+            let mut lines = vec![" Confirm stored placement?".to_owned()];
+            push_line(&mut lines, " Core ", &receipt.core, width);
+            push_line(&mut lines, " Request ", &receipt.request, width);
+            push_line(&mut lines, " Created address ", &receipt.address, width);
+            push_line(
+                &mut lines,
+                " Created at ",
+                &format!("{created_ms} · pid {created_pid}"),
+                width,
+            );
+            push_placement(&mut lines, receipt, width);
             if let Some(anchor) = &receipt.anchor {
                 // The anchor is what the split is placed against: disclosure
-                // only, and never confused with the terminal being placed.
-                lines.push(format!(
-                    " Split anchor {} · {} ms · pid {}",
-                    crate::sidebar::text::clean(&anchor.address),
-                    anchor.created_ms,
-                    anchor.pid,
-                ));
-                lines.push(" Core cannot atomically guard the anchor against replacement".into());
+                // only, never confused with the terminal being placed.
+                push_line(
+                    &mut lines,
+                    " Split anchor ",
+                    &format!(
+                        "{} · {} ms · pid {}",
+                        anchor.address, anchor.created_ms, anchor.pid,
+                    ),
+                    width,
+                );
+                push_line(
+                    &mut lines,
+                    " ",
+                    "Core cannot atomically guard the anchor against replacement",
+                    width,
+                );
             }
-            lines.push(" `y` applies the reviewed placement; Esc sends nothing".into());
-            Some(CardLines {
+            push_line(
+                &mut lines,
+                " ",
+                "`y` applies the reviewed placement; Esc sends nothing",
+                width,
+            );
+            return Some(CardLines {
                 lines,
                 confirm_key: Some('y'),
-            })
-        } else if receipt.disposition == Some(Finished::NotDispatched) {
+            });
+        }
+        let mut lines = vec![" Esc back".to_owned()];
+        if receipt.disposition == Some(Finished::NotDispatched) {
             // A proven retirement names no terminal: the card says exactly
             // that, and never borrows a placement or live fact it lacks.
-            Some(CardLines {
-                lines: vec![
-                    format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
-                    format!(" Disposition {}", Finished::NotDispatched.label()),
-                    " It was retired before dispatch; no terminal exists".to_owned(),
-                    format!(" Core {}", crate::sidebar::text::clean(&receipt.core)),
-                    " Read-only: not a live or attach fact".to_owned(),
-                    " Esc back".to_owned(),
-                ],
-                confirm_key: None,
-            })
-        } else {
-            let facts = format!(
-                "{} · {} ms · pid {}",
-                receipt.address,
-                receipt.created_ms,
-                match receipt.pid {
-                    Some(pid) => pid.to_string(),
-                    None => "none".into(),
-                }
+            push_line(&mut lines, " Request ", &receipt.request, width);
+            push_line(
+                &mut lines,
+                " Disposition ",
+                Finished::NotDispatched.label(),
+                width,
             );
-            Some(CardLines {
-                lines: vec![
-                    format!(" Request {}", crate::sidebar::text::clean(&receipt.request)),
-                    format!(" Terminal {facts}"),
-                    format!(" Placement {}", receipt.placement),
-                    match receipt.version {
-                        Some(version) => format!(" Confirmed at document version {version}"),
-                        None => " Placement unconfirmed: no matching receipt".to_owned(),
-                    },
-                    " Read-only: not a live or attach fact".to_owned(),
-                    " Esc back".to_owned(),
-                ],
-                confirm_key: None,
-            })
+            push_line(
+                &mut lines,
+                " ",
+                "It was retired before dispatch; no terminal exists",
+                width,
+            );
+            push_line(&mut lines, " Core ", &receipt.core, width);
+        } else {
+            // A placed receipt: its exact terminal and the placement it
+            // records, read-only. It names an existing terminal already
+            // accepted, so it can never dispatch.
+            push_line(&mut lines, " Request ", &receipt.request, width);
+            push_line(
+                &mut lines,
+                " Terminal ",
+                &format!(
+                    "{} · {} ms · pid {}",
+                    receipt.address,
+                    receipt.created_ms,
+                    match receipt.pid {
+                        Some(pid) => pid.to_string(),
+                        None => "none".into(),
+                    }
+                ),
+                width,
+            );
+            push_placement(&mut lines, receipt, width);
+            push_line(
+                &mut lines,
+                " ",
+                &match receipt.version {
+                    Some(version) => format!("Confirmed at document version {version}"),
+                    None => "Placement unconfirmed: no matching receipt".to_owned(),
+                },
+                width,
+            );
         }
+        push_line(
+            &mut lines,
+            " ",
+            "Read-only: not a live or attach fact",
+            width,
+        );
+        Some(CardLines {
+            lines,
+            confirm_key: None,
+        })
     }
+}
+
+fn push_placement(lines: &mut Vec<String>, receipt: &ReceiptView, width: u16) {
+    push_line(lines, " Placement ", &receipt.placement, width);
+    if let Some(space) = &receipt.space {
+        push_line(lines, " Space ", space, width);
+    }
+    if let Some(tab) = &receipt.tab {
+        push_line(lines, " Tab ", tab, width);
+    }
+}
+
+/// Append one label-plus-value field to `lines`, wrapped to `width` so a value
+/// wider than the card is shown whole instead of being cut.
+fn push_line(lines: &mut Vec<String>, label: &str, value: &str, width: u16) {
+    lines.extend(wrap_field(
+        label,
+        &crate::sidebar::text::clean(value),
+        width,
+    ));
+}
+
+/// Wrap on grapheme boundaries, keeping each continuation aligned to the
+/// value. A label or grapheme that cannot fit leaves an oversized line so
+/// the completeness gate rejects the review.
+fn wrap_field(label: &str, value: &str, width: u16) -> Vec<String> {
+    let width = usize::from(width);
+    let margin = display_width(label);
+    if margin >= width {
+        return vec![format!("{label}{value}")];
+    }
+    let mut lines = Vec::new();
+    let mut line = label.to_owned();
+    let mut used = margin;
+    for grapheme in value.graphemes(true) {
+        let cells = display_width(grapheme);
+        if used + cells > width && used > margin {
+            lines.push(line);
+            line = " ".repeat(margin);
+            used = margin;
+        }
+        line.push_str(grapheme);
+        used += cells;
+    }
+    lines.push(line);
+    lines
 }
 
 /// Whether every material line of a card fits `width × height` untruncated.
@@ -369,9 +457,9 @@ impl NavigatorState {
 /// [`CardFit::Truncated`], and a card taller than the rectangle is truncated.
 pub(crate) fn card_fit(lines: &[String], width: u16, height: u16) -> CardFit {
     if usize::from(height) < lines.len()
-        || lines.iter().any(|line| {
-            u16::try_from(crate::chrome::render::display_width(line)).unwrap_or(u16::MAX) > width
-        })
+        || lines
+            .iter()
+            .any(|line| display_width(line) > usize::from(width))
     {
         return CardFit::Truncated;
     }

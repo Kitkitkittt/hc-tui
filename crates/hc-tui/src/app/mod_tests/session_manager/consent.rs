@@ -227,7 +227,7 @@ async fn a_long_distinct_list_pages_until_every_id_was_drawn() {
     while !seen.contains("y create distinct") {
         pages += 1;
         assert!(pages < 40, "paging never confirmed the drawn set: {seen}");
-        app.on_key(press(Key::Right), 80);
+        app.on_key(press(Key::ArrowRight), 80);
         seen = screen(&mut app);
         assert!(seen.contains("Distinct launch"), "{seen}");
     }
@@ -290,12 +290,12 @@ async fn turning_after_every_page_drawn_needs_the_new_page_drawn() {
     while !seen.contains("y create distinct") {
         pages += 1;
         assert!(pages < 40, "paging never confirmed the drawn set: {seen}");
-        app.on_key(press(Key::Right), 80);
+        app.on_key(press(Key::ArrowRight), 80);
         seen = screen(&mut app);
     }
     // Turn once more: the previous page's hit rectangle must not consent to
     // a page that has not been drawn yet, and the card must still draw.
-    app.on_key(press(Key::Right), 80);
+    app.on_key(press(Key::ArrowRight), 80);
     app.on_key(press(Key::Char('y')), 80);
     assert_eq!(app.pending_actions, 0, "a stale hit rect confirmed");
     assert!(accepted.try_recv().is_err());
@@ -331,7 +331,7 @@ async fn a_resized_card_starts_its_pages_over() {
     while !seen.contains("y create distinct") {
         pages += 1;
         assert!(pages < 40, "paging never confirmed the drawn set: {seen}");
-        app.on_key(press(Key::Right), 80);
+        app.on_key(press(Key::ArrowRight), 80);
         seen = screen(&mut app);
     }
     // A different body is a different card: it starts at page one again and
@@ -360,7 +360,7 @@ async fn a_meaningful_change_after_paging_refuses_a_stale_confirmation() {
     while !seen.contains("y create distinct") {
         pages += 1;
         assert!(pages < 40, "paging never confirmed the drawn set: {seen}");
-        app.on_key(press(Key::Right), 80);
+        app.on_key(press(Key::ArrowRight), 80);
         seen = screen(&mut app);
         assert!(seen.contains("Distinct launch"), "paging left the card");
     }

@@ -31,8 +31,12 @@
 //! tab order, and profiles, and settles each focus key by a fresh revision
 //! and exact address. The workspace return leg restores its tab and focus.
 //! After detach, the document and terminal incarnations stay unchanged.
-//! A line from before detach is still visible, and one typed probe on the
-//! same address confirms the restored client can send input.
+//! The restored tab must draw the saved Dwindle, not the stored Classic tree:
+//! its marker cells must put the companions about half a surface right of
+//! the focused primary and stacked in member order, which the seeded 35%
+//! Classic tree cannot do at either candidate sidebar width. A line from
+//! before detach is still visible, and one typed probe on the same address
+//! confirms the restored client sends input there, seen once and nowhere else.
 
 use super::*;
 
@@ -69,8 +73,12 @@ const PREVIOUS: &[u8] = b"\x1b[91;3u";
 const OPEN_PICKER: &[u8] = b"\x02\x1b[17~";
 /// `prefix+f8` (`\x1b[19~`) hops to the next workspace.
 const NEXT_WORKSPACE: &[u8] = b"\x02\x1b[19~";
-/// `prefix+b` folds the stock sidebar to its 4-column strip.
+/// `prefix+b` folds the stock 26-column sidebar to its 4-column strip.
 const SIDEBAR: &[u8] = b"\x02b";
+/// The stock 26-column sidebar and its 4-column `Compact` fold. Both are
+/// candidate widths for a relaunch: `prefix+b` persists the fold.
+const STOCK_SIDEBAR: u16 = 26;
+const SIDEBAR_COLLAPSED: u16 = 4;
 /// `prefix+tab` cycles to the next pane in stored member order.
 const CYCLE_NEXT: &[u8] = b"\x02\x09";
 /// `prefix+z` toggles the transient zoom overlay.
@@ -158,8 +166,8 @@ async fn seed_space(
             members.push(address);
             own.push(marker.to_owned());
         }
-        // A manual split, not the balanced one: the first pane keeps 55% of
-        // the width; with a third member the rest stacks at 35% of the height.
+        // Keep the manual widths distinct from Dwindle: 55% with two panes,
+        // 35% with three, where the remaining two panes stack equally.
         let tree = match members.as_slice() {
             [only] => Tree::pane(only.clone()),
             [first, second] => Tree::split(
@@ -262,8 +270,12 @@ async fn focus_barrier(
     }
 }
 
-/// Select a tab through the stock numbered key and wait for the published
-/// focus, then verify the exact markers on a surface wide enough for tiles.
+/// Select `space`'s tab `tab` through the stock numbered key. A tab whose
+/// stored focus already names one of its members is drawn without a key; the
+/// active entry must then already be that tab, so the shortcut cannot hide a
+/// stale document. Otherwise the key is sent and its fresh focus publication
+/// is settled before the exact drawn markers are read: the whole tab, except
+/// under Minimal, where only the focused pane is drawn.
 async fn tab(
     tui: &Tui,
     vt: &mut Vt,
@@ -425,6 +437,69 @@ async fn shells(client: &Client) -> BTreeMap<String, (u64, u32)> {
     all
 }
 
+/// The `(column, row)` where `marker`'s `WP-` label starts on the frame.
+fn marker_cell(vt: &Vt, marker: &str) -> Option<(u16, u16)> {
+    let needle = format!("WP-{marker}");
+    let (_, rows) = vt.size().ok()?;
+    (0..rows).find_map(|row| {
+        let text = vt.screen_row_text(u32::from(row), COLS).ok()?;
+        text.find(&needle).map(|at| {
+            (
+                unicode_width::UnicodeWidthStr::width(&text[..at]) as u16,
+                row,
+            )
+        })
+    })
+}
+
+/// Dwindle places the focused marker at left and the two remaining markers
+/// in canonical order down the right half. The seeded 35% Classic split
+/// cannot produce that spacing at either sidebar width.
+fn draws_dwindle(vt: &Vt, space: &Space, primary: &str) -> bool {
+    let Some((left, _)) = marker_cell(vt, &marker_of(space, 3, primary)) else {
+        return false;
+    };
+    let mut companions = space
+        .members(3)
+        .iter()
+        .filter(|address| address.as_str() != primary)
+        .map(|address| marker_cell(vt, &marker_of(space, 3, address)));
+    let (Some(Some((right, top))), Some(Some((bottom_x, bottom)))) =
+        (companions.next(), companions.next())
+    else {
+        return false;
+    };
+    right > left
+        && right == bottom_x
+        && top < bottom
+        && [STOCK_SIDEBAR, SIDEBAR_COLLAPSED]
+            .iter()
+            .any(|sidebar| (right - left).abs_diff((COLS - sidebar) / 2) <= 4)
+}
+
+/// Match a complete output line on the focused pane's left edge, after its
+/// own banner. A shell can echo the command and wrap it before printing.
+fn retained_output(vt: &Vt, marker: &str, needle: &str) -> bool {
+    use unicode_width::UnicodeWidthChar;
+
+    let Some((column, banner_row)) = marker_cell(vt, marker) else {
+        return false;
+    };
+    (banner_row + 1..ROWS).any(|row| {
+        vt.screen_row_text(u32::from(row), COLS).is_ok_and(|text| {
+            let mut cells = 0;
+            text.char_indices().any(|(offset, ch)| {
+                let starts_here = cells == usize::from(column)
+                    && text[offset..]
+                        .strip_prefix(needle)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '));
+                cells += ch.width().unwrap_or(0);
+                starts_here
+            })
+        })
+    })
+}
+
 /// Every tab's canonical root, keyed by tab, for navigation comparisons that
 /// must ignore deliberate focus-field writes.
 fn layout_roots(document: &Document) -> BTreeMap<String, Option<Tree>> {
@@ -435,7 +510,7 @@ fn layout_roots(document: &Document) -> BTreeMap<String, Option<Tree>> {
         .collect()
 }
 
-/// `address`'s own marker from the seeded three-pane tab.
+/// `address`'s own marker in `space`'s tab `tab`.
 fn marker_of(space: &Space, tab: usize, address: &str) -> String {
     let at = space
         .members(tab)
@@ -514,7 +589,11 @@ async fn saved_profiles_project_and_restore() {
     );
     tokens(&tui, &mut vt, &all, alpha.markers(1), "the seeded opener").await;
     tab(&tui, &mut vt, &client, &all, alpha, 2).await;
-    tab(&tui, &mut vt, &client, &all, alpha, 3).await;
+    let classic = tab(&tui, &mut vt, &client, &all, alpha, 3).await;
+    assert!(
+        !draws_dwindle(&vt, alpha, classic.focus.as_deref().expect("Classic focus")),
+        "the paint oracle must reject the drawn Classic control"
+    );
 
     // Classic → Grid on that three-pane tab: three 31-column lanes are below
     // `MIN_TILE_WIDTH`, so the frame collapses to the focused pane alone.
@@ -637,6 +716,12 @@ async fn saved_profiles_project_and_restore() {
         "Dwindle's companions",
     )
     .await;
+    // ... and the drawn bands are Dwindle's, not the stored 35% tree's.
+    let focused = layout_document(&client).await.tabs[&key(&alpha.tabs()[2])]
+        .focused
+        .clone()
+        .expect("the Dwindle tab focus");
+    dwindle_bands(&tui, &mut vt, alpha, 3, &focused).await;
     for tab_number in [1, 2, 3] {
         tab(&tui, &mut vt, &client, &all, alpha, tab_number).await;
     }
@@ -759,21 +844,26 @@ async fn saved_profiles_project_and_restore() {
     );
 
     // Detach from the three-pane tab, typed at the settled published focus.
+    // The command is spelled in split tokens so the shell's *echo* of it never
+    // contains the needle: only the program's own output can.
     let at_detach = layout_document(&client).await;
     let address = at_detach
         .focus
         .clone()
         .expect("a published focus in alpha's three-pane tab");
     assert!(alpha.members(3).contains(&address));
-    type_until_read(
+    let addresses: Vec<_> = original.keys().map(String::as_str).collect();
+    let before = type_until_read(
         &tui,
         &mut vt,
         &client,
-        &[address.as_str()],
-        b"printf '%s%s\\n' before_ detach\r",
+        &addresses,
+        b"printf '%s%s\\n%s%s\\n' before_ detach tail Mark\r",
         "before_detach",
+        "tailMark",
     )
     .await;
+    assert_eq!(before, address, "the detach probe reached another shell");
     detach(&mut tui).await;
     assert_eq!(
         shells(&client).await,
@@ -781,44 +871,83 @@ async fn saved_profiles_project_and_restore() {
         "detach ended or replaced a shell"
     );
 
-    // The relaunch restores the tab and the pane focused before detach: the
-    // same typed address is drawn again and its scrollback is intact, and no
-    // navigation is sent before that evidence exists.
+    // The relaunch must restore the detached tab and its saved Dwindle before
+    // anything is typed at it. Three facts, all from the drawn frame:
+    // 1. the exact marker set of alpha's three-pane tab is drawn, once each;
+    // 2. the saved focus is the left-most member (Dwindle leads with the
+    //    focused pane) and the document keeps the canonical Classic tree;
+    // 3. the companions' paint starts half a surface away from the primary's,
+    //    which the seeded Classic tree (a 35% first pane) cannot produce at
+    //    either candidate sidebar width.
     let mut tui = spawn_tui(&scratch);
     let mut vt = Vt::new(COLS, ROWS, 4096);
-    let marker = format!("WP-{}", marker_of(alpha, 3, &address));
-    // Require the exact shell's output before typing. The single probe
-    // below proves that this pane also regained interactive focus.
+    let settled = layout_document(&client).await;
+    assert_eq!(
+        (
+            settled.profiles.get(&alpha.key),
+            settled.order.get(&alpha.key),
+            settled.active.get(&alpha.key),
+            layout_roots(&settled),
+        ),
+        (
+            Some(&LayoutProfile::Dwindle),
+            at_detach.order.get(&alpha.key),
+            at_detach.active.get(&alpha.key),
+            layout_roots(&at_detach),
+        ),
+        "the relaunch lost the saved preference, order, active tab or a tree"
+    );
+    assert_eq!(settled.focus.as_deref(), Some(address.as_str()));
+    tokens(
+        &tui,
+        &mut vt,
+        &all,
+        alpha.markers(3),
+        "the restored three-pane Dwindle",
+    )
+    .await;
     until_screen(
         &tui,
         &mut vt,
-        |v| {
-            let text = screen(v);
-            text.contains("before_detach") && text.contains(&marker)
-        },
-        "the restored focus's own shell",
+        |v| draws_dwindle(v, alpha, &address),
+        "Dwindle's drawn geometry at the restored focus",
     )
     .await;
-    assert_eq!(
-        layout_document(&client).await,
-        at_detach,
-        "the relaunch changed the settled layout document"
-    );
+    // The pre-detach output is back at the focused pane's own marker column.
+    let lead = marker_of(alpha, 3, &address);
+    until_screen(
+        &tui,
+        &mut vt,
+        |v| retained_output(v, &lead, "before_detach"),
+        "the pre-detach line back under the restored pane's own marker",
+    )
+    .await;
     assert_eq!(
         shells(&client).await,
         original,
         "the relaunch replaced a shell"
     );
-    let read = type_until_read(
+
+    // The same probe after the relaunch: the fresh output (`taleMark` after
+    // `after_relaunch` in program order) completes once at the detached
+    // address, with nothing in any other seeded member; the pre-detach line
+    // checked above was that shell's own scrollback.
+    let after = type_until_read(
         &tui,
         &mut vt,
         &client,
-        &[address.as_str()],
-        b"printf '%s%s\\n' after_ relaunch\r",
+        &addresses,
+        b"printf '%s%s\\n%s%s\\n' after_ relaunch tale Mark\r",
         "after_relaunch",
+        "taleMark",
     )
     .await;
-    assert_eq!(read, address, "the relaunch reached another shell");
+    assert_eq!(after, address, "the relaunch reached another shell");
+    assert_eq!(
+        layout_document(&client).await,
+        at_detach,
+        "the relaunch's probe changed the layout document"
+    );
     detach(&mut tui).await;
     let _ = client.close().await;
     scratch.finish().expect("scratch teardown");

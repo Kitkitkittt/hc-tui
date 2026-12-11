@@ -1,13 +1,13 @@
 //! Session-manager selection and the local consent boundary for shell creation.
 //!
-//! The backend [`session::review`] is taken once, when the form becomes the
+//! The backend [`review`](crate::operations::session::review) is taken once, when the form becomes the
 //! review card (`review_session`). The card stores that exact typed review,
 //! its target, anchor and placement, its request id and every unresolved id
 //! it must show. `submit_session` revalidates those facts, then submits the
 //! stored review unchanged: it never regenerates one and never widens the
 //! consent it recorded. A watch/Core change reopens the form.
 use crate::chrome::{navigator::NavigatorTarget, snapshot::ClientEndpointId};
-use crate::operations::session::{self, SessionResult, SessionStatus};
+use crate::operations::session::{SessionResult, SessionStatus};
 
 use super::{
     App,

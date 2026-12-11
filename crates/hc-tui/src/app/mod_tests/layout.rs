@@ -253,7 +253,7 @@ async fn classic_side_by_side_resize_left_writes_the_shrunk_ratio() {
 
     app.on_action(KeybindAction::EnterResizeMode, 120);
     app.on_input(
-        UiEvent::Key(term_key(Key::Left, Mods::NONE, Action::Press)),
+        UiEvent::Key(term_key(Key::ArrowLeft, Mods::NONE, Action::Press)),
         120,
     );
     let result = tokio::time::timeout(
@@ -316,7 +316,7 @@ async fn resize_up_without_a_vertical_split_never_writes() {
 
     app.on_action(KeybindAction::EnterResizeMode, 120);
     app.on_input(
-        UiEvent::Key(term_key(Key::Up, Mods::NONE, Action::Press)),
+        UiEvent::Key(term_key(Key::ArrowUp, Mods::NONE, Action::Press)),
         120,
     );
     let result = tokio::time::timeout(
