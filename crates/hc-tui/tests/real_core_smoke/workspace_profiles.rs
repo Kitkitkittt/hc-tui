@@ -36,18 +36,21 @@
 //! the focused primary and stacked in member order, which the seeded 35%
 //! Classic tree cannot do at either candidate sidebar width.
 //!
-//! **Scrollback survives the swap.** Each probe prints a marker, then enough
-//! filler rows to push that marker out of the 34-row pane, then a completion
-//! word. The live viewport shows the completion and not the marker; the
-//! client's own copy-mode search still finds exactly that row, drawn at the
-//! pane's first column, before detach. The relaunch keeps the shell, so its
-//! whole scrollback comes back too: the live viewport again shows the
-//! completion without the marker, copy-mode search finds the pre-detach row
-//! again, and `q` puts the viewport back at the entry row. One typed probe on
-//! the same address then completes once and nowhere else, so the relaunched
-//! client sends input to the same shell. The probe reprints the pane's own
-//! seeded marker below its output so the restored tab's marker set stays
-//! exact after filler scrolled the original banner away.
+//! **One off-screen row survives the swap.** The pre-detach probe prints a
+//! marker, enough filler rows to push it out of the 34-row pane, then a
+//! completion word. The live viewport shows the completion and not the
+//! marker, and that completion is sampled by a `terminal.read` the core
+//! reports complete. Before detach the client's own copy-mode search finds
+//! that one marker, drawn at the pane's content column, and `q` gives the
+//! entry viewport back at the same row. The relaunch keeps the shell, so the
+//! same one marker is found again in the restored pane, `q` restores that
+//! entry row again, and only then is a further probe typed at the same
+//! address; it completes once in a reading the core reports complete at that
+//! one address. These claims are about the sampled marker and the restored
+//! pane's own retained text - not a whole scrollback, and not a global
+//! absence or duplicate check. The probe reprints the pane's own seeded
+//! marker below its output so the restored tab's marker set stays exact
+//! after filler scrolled the original banner away.
 
 use super::*;
 
@@ -494,6 +497,56 @@ fn draws_dwindle(vt: &Vt, space: &Space, primary: &str) -> bool {
             .any(|sidebar| (right - left).abs_diff((COLS - sidebar) / 2) <= 4)
 }
 
+/// The pane's live view, as the row its completion word occupies: copy mode
+/// enters on the live viewport, so leaving it must restore this row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewport {
+    row: u16,
+    col: u16,
+}
+
+/// Record the live viewport: the completion word is drawn and the probe's
+/// marker, which the filler rows pushed above it, is not.
+async fn viewport(tui: &Tui, vt: &mut Vt, needle: &str, what: &str) -> Viewport {
+    until_screen(
+        tui,
+        vt,
+        |v| {
+            let text = screen(v);
+            text.contains("tailMark") && !text.contains(needle)
+        },
+        what,
+    )
+    .await;
+    // The probe scrolled this pane's own banner away, so its marker cannot
+    // supply the pane's content column; the probe's own output row does.
+    Viewport {
+        row: drawn_row(vt, "tailMark").expect("the completion word is drawn"),
+        col: drawn_column(vt, "tailMark").expect("the completion word is drawn"),
+    }
+}
+
+/// `q` must give back the recorded viewport immediately: copy mode's own
+/// entry offset, not a reset to the bottom that a following forward key
+/// would only hide by scrolling again. Nothing is typed at the pane between
+/// `q` and this check.
+async fn viewport_restored(tui: &Tui, vt: &mut Vt, needle: &str, view: Viewport, what: &str) {
+    until_screen(
+        tui,
+        vt,
+        |v| {
+            let text = screen(v);
+            !text.contains(" COPY ")
+                && text.contains("tailMark")
+                && !text.contains(needle)
+                && drawn_row(v, "tailMark") == Some(view.row)
+                && drawn_column(v, "tailMark") == Some(view.col)
+        },
+        what,
+    )
+    .await;
+}
+
 /// The display column where `needle` starts on the first drawn row that
 /// holds it, or `None` when no row does.
 fn drawn_column(vt: &Vt, needle: &str) -> Option<u16> {
@@ -515,10 +568,9 @@ fn drawn_row(vt: &Vt, needle: &str) -> Option<u16> {
 }
 
 /// Find `needle` through the client's own copy-mode search (the pane's
-/// retained scrollback, not the live viewport), prove the single match is
-/// drawn at `column`, and leave copy mode with `q` back at the live viewport.
-/// The mode bar's `current/total` is the client's own account of the match,
-/// and the drawn row is where the search scrolled to.
+/// retained text, not the live viewport) and prove that one match is drawn at
+/// `column`. The mode bar's `1/1` is the client's own count for the pane it
+/// searched; it is not a document-wide absence claim. `q` leaves copy mode.
 async fn searched_scrollback(tui: &Tui, vt: &mut Vt, needle: &str, column: u16, what: &str) {
     tui.type_keys(COPY_MODE);
     until_screen(
@@ -912,10 +964,11 @@ async fn saved_profiles_project_and_restore() {
         .expect("a published focus in alpha's three-pane tab");
     assert!(alpha.members(3).contains(&address));
     let addresses: Vec<_> = original.keys().map(String::as_str).collect();
-    // The probe prints its marker, then enough filler rows to push that row
-    // out of the 34-row pane, then the completion word. The scrollback proof
-    // is therefore about a row genuinely above the live viewport, and the
-    // whole probe stays inside the core's 50-line history window.
+    // The probe prints its marker, then enough filler rows to push that one
+    // row out of the 34-row pane, then the completion word. Each claim below
+    // is about that single off-screen marker, and its completion is sampled
+    // by a `terminal.read` the core reports complete - not about a whole
+    // scrollback, and not a global claim that no copy exists anywhere.
     // The pane's own label is reprinted at the bottom so the seeded marker
     // set stays drawable after the filler scrolled the original banner away.
     let lead = marker_of(alpha, 3, &address);
@@ -936,46 +989,30 @@ async fn saved_profiles_project_and_restore() {
     .await;
     assert_eq!(before, address, "the detach probe reached another shell");
     // Live viewport: the completion word is drawn and the row it scrolled
-    // past is not - the pre-detach half of the scrollback claim.
-    until_screen(
+    // past is not. Copy mode enters here, so `q` must bring this row back.
+    let view = viewport(
         &tui,
         &mut vt,
-        |v| {
-            let text = screen(v);
-            text.contains("tailMark") && !text.contains("before_detach")
-        },
+        "before_detach",
         "the marker above the live viewport before detach",
     )
     .await;
-    let tail_row = drawn_row(&vt, "tailMark").expect("the completion word is drawn");
-    // The pane's own content column: the probe's output starts at it, so the
-    // completion word's column is where a scrolled-back row must land too.
-    // (The probe scrolled this pane's own banner away, so its marker cannot
-    // supply that column.)
-    let pane_col = drawn_column(&vt, "tailMark").expect("the completion word is drawn");
-    // The client's own scrollback route must still find the marker: copy-mode
-    // search reads the pane's retained text, the match is drawn at the pane's
-    // first column, and `q` restores the live viewport before the next probe.
+    // The client's own scrollback route must still find the marker above it:
+    // copy-mode search over the pane's retained text, the single match drawn
+    // at the pane's own content column.
     searched_scrollback(
         &tui,
         &mut vt,
         "before_detach",
-        pane_col,
+        view.col,
         "the marker in the scrollback before detach",
     )
     .await;
-    // Leaving copy mode restores the entry offset: the same live view, with
-    // the completion word where it was and the marker still above it.
-    until_screen(
+    viewport_restored(
         &tui,
         &mut vt,
-        |v| {
-            let text = screen(v);
-            !text.contains(" COPY ")
-                && text.contains("tailMark")
-                && !text.contains("before_detach")
-                && drawn_row(v, "tailMark") == Some(tail_row)
-        },
+        "before_detach",
+        view,
         "the entry viewport restored after copy mode",
     )
     .await;
@@ -1028,27 +1065,31 @@ async fn saved_profiles_project_and_restore() {
         "Dwindle's drawn geometry at the restored focus",
     )
     .await;
-    // The pre-detach marker sits above the restored pane's live viewport (the
-    // probe's filler rows pushed it out), so the live frame cannot show it;
-    // the client's own copy-mode search must still find exactly it, at the
-    // pane's own first column.
-    until_screen(
+    // The pre-detach marker sits above the restored pane's live viewport
+    // (the probe's filler rows pushed it out). Copy mode enters on that
+    // viewport; its search still finds exactly the one marker, and `q` must
+    // give the same viewport back before any further key can scroll it.
+    let view = viewport(
         &tui,
         &mut vt,
-        |v| {
-            let text = screen(v);
-            text.contains("tailMark") && !text.contains("before_detach")
-        },
+        "before_detach",
         "the restored pane's live viewport, marker still above it",
     )
     .await;
-    let pane_col = drawn_column(&vt, "tailMark").expect("the completion word is drawn");
     searched_scrollback(
         &tui,
         &mut vt,
         "before_detach",
-        pane_col,
+        view.col,
         "the pre-detach marker in the restored pane's scrollback",
+    )
+    .await;
+    viewport_restored(
+        &tui,
+        &mut vt,
+        "before_detach",
+        view,
+        "the restored pane's entry viewport after copy mode",
     )
     .await;
     assert_eq!(
@@ -1057,9 +1098,10 @@ async fn saved_profiles_project_and_restore() {
         "the relaunch replaced a shell"
     );
 
-    // The same probe after the relaunch completes once at the detached
-    // address, with nothing in any other seeded member; the shell that ran it
-    // and the client that drew it therefore kept both sides of a relaunch.
+    // Only now, after `q` gave the restored viewport back, is a further probe
+    // typed at the same address. It completes once and its sampled reading,
+    // which the core reports complete, names exactly this one member: the
+    // relaunched client still sends input to the same shell.
     let after = type_until_read(
         &tui,
         &mut vt,

@@ -65,8 +65,9 @@ an unclaimed reservation, `s` to reconcile an uncertain outcome from Core, or
 review, `y` applies that placement and `Esc` sends nothing. These actions never
 launch a replacement. Placed receipts record the committed layout change, not
 whether the terminal is still live or can accept input.
-If the card is incomplete, enlarge the terminal and press `p` again before
-confirming. A clipped review cannot apply a placement.
+If the review is clipped, press `Esc` to dismiss it if it is still open.
+Enlarge the terminal, then press `p` on the selected attempt to open a fresh
+review. Only a complete review can apply the placement.
 Search by request ID to find retained **Not dispatched** records after an
 uncertain retirement. They are read-only and cannot be submitted again.
 A split review records the anchor's address, creation time, and PID. To

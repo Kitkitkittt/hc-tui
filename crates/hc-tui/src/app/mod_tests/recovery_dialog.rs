@@ -835,8 +835,27 @@ async fn generated_split_keys_render_whole_and_one_confirm_places_exactly_once()
     assert!(accepted.try_recv().is_err());
     assert!(app.navigator.as_ref().unwrap().receipt.is_none());
 
+    // Follow the documented recovery from an open clipped card, without
+    // attempting its confirm: dismiss it, enlarge, and review again.
+    press_row_key(&mut app, 'p');
+    draw_to(&mut app, 100, 12);
+    assert_eq!(
+        app.navigator_hits.card.expect("reopened short card").fit,
+        CardFit::Truncated
+    );
+    app.on_key(press(Key::Escape), 100);
+    draw_to(&mut app, 100, 30);
+    assert!(app.navigator_hits.card.is_none());
+    assert_eq!(app.pending_actions, 0, "dismissing sent an action");
+    assert!(accepted.try_recv().is_err());
+
     press_row_key(&mut app, 'p');
     draw_to(&mut app, 100, 30);
+    assert_eq!(
+        app.navigator_hits.card.expect("fresh complete card").fit,
+        CardFit::Complete
+    );
+    assert_eq!(app.pending_actions, 0, "reopening sent an action");
     app.on_key(press(Key::Char('y')), 100);
     assert_eq!(
         app.pending_actions, 1,
