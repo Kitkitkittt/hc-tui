@@ -48,12 +48,13 @@ async fn painted(app: &mut App) -> Vec<FakeCore> {
 }
 
 #[tokio::test]
-async fn zoom_always_renders_the_terminal_receiving_input() {
+async fn legacy_persisted_zoom_is_ignored_and_transient_zoom_follows_input() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
     app.focused = Some("t2".into());
     app.refresh_projection();
     let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
     let key = crate::project::layout_key(None, &tab);
+    // A saved zoom from an older client must not survive a relaunch.
     app.view.documents_mut().insert(
         hc_proto::watch::DocKey {
             machine: None,
@@ -72,6 +73,7 @@ async fn zoom_always_renders_the_terminal_receiving_input() {
     );
     app.focus_tab(&tab);
     assert_eq!(app.focused.as_deref(), Some("t2"));
+    assert!(app.shell_state.zoom.is_none(), "persisted zoom never re-applies");
     app.focused = Some("t1".into());
     app.refresh_projection();
     assert_eq!(app.visible_panes(), ["t1"]);
@@ -361,11 +363,14 @@ async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
     let held = app.size_leases["t1"].allocated_size();
     let zoomed_split = app.size_leases["t2"].allocated_size();
 
-    doc(
-        &mut app,
-        serde_json::json!({"schema":1,"focus":"t2","tabs":{key:{"root":split,"zoomed":"t2"}}}),
-        2,
-    );
+    // A transient zoom, not a persisted one: it covers t1 while t2 takes the
+    // whole surface, and the covered pane keeps its last lease.
+    app.focused = Some("t2".into());
+    app.refresh_projection();
+    app.shell_state.zoom = Some(super::super::shell_state::TransientZoom {
+        tab: tab.clone(),
+        terminal: "t2".into(),
+    });
     term.backend_mut().resize(80, 30);
     draw(&mut app, &mut term, 1);
 

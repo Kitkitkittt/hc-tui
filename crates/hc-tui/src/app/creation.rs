@@ -3,7 +3,7 @@ use super::*;
 use crate::operations::{Action, Change, Creation, Member, Promotion};
 use std::collections::BTreeMap;
 
-fn opaque_id() -> Result<String, String> {
+pub(super) fn opaque_id() -> Result<String, String> {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")

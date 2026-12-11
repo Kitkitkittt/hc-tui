@@ -82,6 +82,9 @@ pub enum KeybindAction {
     OpenNotificationTarget,
     Detach,
     OpenNavigator,
+    OpenLayoutProfiles,
+    CycleLayoutProfile { forward: bool },
+    OpenSessionManager,
 }
 
 pub fn resolve_direct_binding(keybinds: &Keybinds, key: &TerminalKey) -> Option<KeybindMatch> {
@@ -161,6 +164,16 @@ pub fn resolve_non_indexed_action(
         (&keybinds.detach, KeybindAction::Detach),
         (&keybinds.goto, KeybindAction::OpenNavigator),
         (&keybinds.update, KeybindAction::Update),
+        (&keybinds.layout_profile_picker, KeybindAction::OpenLayoutProfiles),
+        (
+            &keybinds.next_layout_profile,
+            KeybindAction::CycleLayoutProfile { forward: true },
+        ),
+        (
+            &keybinds.previous_layout_profile,
+            KeybindAction::CycleLayoutProfile { forward: false },
+        ),
+        (&keybinds.session_manager, KeybindAction::OpenSessionManager),
     ] {
         if action_matches(bindings, key, dispatch) {
             return Some(action);

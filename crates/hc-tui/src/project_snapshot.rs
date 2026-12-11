@@ -99,18 +99,32 @@ pub(super) fn structured_snapshot_from_spaces(
                         .filter(|id| members.contains(id))
                 })
                 .or_else(|| members.first().cloned());
-            let zoomed = stored
-                .and_then(|l| l.zoomed.as_ref())
-                .filter(|id| members.contains(id))
-                .and_then(|_| focused.clone());
+            // A named profile is a derived presentation over the canonical
+            // tree's live members: the stored root (and its manual ratios)
+            // stay authoritative for every later layout edit.
+            let profile = own
+                .profiles
+                .get(&layout_key(machine, workspace_id))
+                .copied()
+                .unwrap_or_default();
+            let presentation = if profile == crate::layout::LayoutProfile::Classic {
+                None
+            } else {
+                profile
+                    .tree(Some(&root), &members, focused.as_deref())
+                    .filter(crate::structure::Tree::valid)
+            };
             layouts.insert(
                 tab_id.clone(),
                 crate::structure::TabLayout {
                     root: Some(root),
                     focused,
-                    zoomed: zoomed.clone(),
+                    // A saved zoom from an older client is never reapplied:
+                    // zoom is transient client geometry.
+                    zoomed: None,
                     name: stored.and_then(|l| l.name.clone()),
-                    ..Default::default()
+                    profile,
+                    presentation,
                 },
             );
             tab_ids.push(tab_id.clone());
@@ -171,7 +185,9 @@ pub(super) fn structured_snapshot_from_spaces(
                 number: tab_number,
                 label: tab_label.clone(),
                 custom_label,
-                zoomed: zoomed.is_some(),
+                // The transient zoom overlay is client geometry outside this
+                // projection, so the tab bar shows no persisted `Z` marker.
+                zoomed: false,
                 focused: tab_members
                     .iter()
                     .any(|t| selected == Some(t.address.as_str())),

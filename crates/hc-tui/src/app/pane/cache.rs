@@ -99,6 +99,17 @@ impl Pane {
         self.incarnation
     }
 
+    pub(crate) fn painted_active_attach(&self) -> Option<&Attach> {
+        match &self.state {
+            State::Live(live)
+                if live.spec.role == Role::Active && self.has_fresh_paint() =>
+            {
+                Some(&live.attach)
+            }
+            _ => None,
+        }
+    }
+
     /// The wire ended: its VT may have missed bytes, so it is no longer
     /// current and no attach may continue it.
     pub(super) fn wire_lost(&mut self) {

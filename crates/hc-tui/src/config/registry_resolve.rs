@@ -40,6 +40,10 @@ impl Config {
             close_workspace: ActionKeybinds::default(),
             workspace_picker: ActionKeybinds::default(),
             goto: ActionKeybinds::default(),
+            layout_profile_picker: ActionKeybinds::default(),
+            next_layout_profile: ActionKeybinds::default(),
+            previous_layout_profile: ActionKeybinds::default(),
+            session_manager: ActionKeybinds::default(),
             detach: ActionKeybinds::default(),
             reload_config: ActionKeybinds::default(),
             update: ActionKeybinds::default(),
@@ -165,6 +169,14 @@ impl Config {
             apply_action!(keybinds.close_workspace, close_workspace, source);
             apply_action!(keybinds.workspace_picker, workspace_picker, source);
             apply_action!(keybinds.goto, goto, source);
+            apply_action!(keybinds.layout_profile_picker, layout_profile_picker, source);
+            apply_action!(keybinds.next_layout_profile, next_layout_profile, source);
+            apply_action!(
+                keybinds.previous_layout_profile,
+                previous_layout_profile,
+                source
+            );
+            apply_action!(keybinds.session_manager, session_manager, source);
             apply_action!(keybinds.detach, detach, source);
             apply_action!(keybinds.reload_config, reload_config, source);
             apply_action!(keybinds.update, update, source);

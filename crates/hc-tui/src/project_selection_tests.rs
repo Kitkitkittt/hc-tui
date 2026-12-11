@@ -144,3 +144,19 @@ fn known_words_keep_raw_sidebar_order_including_working_before_done() {
         .insert("child".into(), record("working", "child", "child-title"));
     assert_eq!(selected(&term).0, Some("child"));
 }
+
+#[test]
+fn lifecycle_uses_the_report_not_the_terminal_title() {
+    let mut term = agent("t1", "working");
+    term.title = "Idle · Example".into();
+    term.status = Some(record("working", "example-agent", "Doing work"));
+
+    let live = endpoint_snapshot(&[&term], Some("t1"), 1, 1);
+    assert_eq!(live.agents[0].agent_status, AgentStatus::Working);
+    assert_eq!(live.agents[0].display_agent.as_deref(), Some("example-agent"));
+
+    term.state = "finished".into();
+    term.reason = Some("stopped_by_restart".into());
+    let finished = endpoint_snapshot(&[&term], None, 1, 2);
+    assert!(finished.agents.is_empty(), "a stopped PTY is not a current agent report");
+}

@@ -85,6 +85,10 @@ pub struct KeysConfigOverlay {
     pub close_workspace: Option<BindingConfig>,
     pub workspace_picker: Option<BindingConfig>,
     pub goto: Option<BindingConfig>,
+    pub layout_profile_picker: Option<BindingConfig>,
+    pub next_layout_profile: Option<BindingConfig>,
+    pub previous_layout_profile: Option<BindingConfig>,
+    pub session_manager: Option<BindingConfig>,
     pub navigate_workspace_up: Option<BindingConfig>,
     pub navigate_workspace_down: Option<BindingConfig>,
     pub navigate_pane_left: Option<BindingConfig>,
@@ -155,6 +159,10 @@ pub struct KeysConfig {
     pub close_workspace: BindingConfig,
     pub workspace_picker: BindingConfig,
     pub goto: BindingConfig,
+    pub layout_profile_picker: BindingConfig,
+    pub next_layout_profile: BindingConfig,
+    pub previous_layout_profile: BindingConfig,
+    pub session_manager: BindingConfig,
     pub navigate_workspace_up: BindingConfig,
     pub navigate_workspace_down: BindingConfig,
     pub navigate_pane_left: BindingConfig,
@@ -225,6 +233,10 @@ impl Default for KeysConfig {
             close_workspace: BindingConfig::one("prefix+shift+d"),
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
+            layout_profile_picker: BindingConfig::empty(),
+            next_layout_profile: BindingConfig::empty(),
+            previous_layout_profile: BindingConfig::empty(),
+            session_manager: BindingConfig::empty(),
             navigate_workspace_up: BindingConfig::one("up"),
             navigate_workspace_down: BindingConfig::one("down"),
             navigate_pane_left: BindingConfig::one("h"),
@@ -335,6 +347,10 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(close_workspace);
         apply_field!(workspace_picker);
         apply_field!(goto);
+        apply_field!(layout_profile_picker);
+        apply_field!(next_layout_profile);
+        apply_field!(previous_layout_profile);
+        apply_field!(session_manager);
         apply_field!(navigate_workspace_up);
         apply_field!(navigate_workspace_down);
         apply_field!(navigate_pane_left);

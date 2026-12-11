@@ -6,6 +6,13 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Opt-in workspace profiles: Classic, Minimal, Grid, and Dwindle. The saved
+  profile is separate from the workspace's manual splits and temporary zoom.
+- An opt-in session manager with exact terminal inspection and a separate
+  review step for creating a shell. Cancelling the review starts nothing.
+
 ## 0.1.26 — 2026-12-04
 
 ### Added

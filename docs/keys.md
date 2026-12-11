@@ -29,6 +29,35 @@ The defaults you'll use most:
 Settings changed with `Ctrl+B s` (theme, status indicators, sound, toast delivery) are saved to your Herdr config.
 Nothing else in that file changes. [Runtime](runtime.md) covers the prefix, lock and navigation in more detail.
 
+## Workspace layouts and sessions
+
+The workspace tools are opt-in, so they do not take over an existing Herdr binding. For example:
+
+```toml
+[keys]
+layout_profile_picker = "prefix+f6"
+previous_layout_profile = "alt+["
+next_layout_profile = "alt+]"
+session_manager = "prefix+m"
+```
+
+The layout picker selects **Classic**, **Minimal**, **Grid**, or **Dwindle** for the current workspace.
+Use `j`/`k` or the arrows, `Enter` to apply, and `Esc` to leave the saved layout unchanged.
+Classic uses the workspace's manual splits; the other profiles arrange the same terminals.
+Zoom is temporary and does not replace the saved profile.
+
+In **Sessions**, use `/` to search or `Ctrl+N` to review a new shell. Use `Tab` and `Shift+Tab`
+to move between fields, and arrow keys to change a choice. `Enter` first shows the target,
+directory, and placement; only **y create** (or clicking that button) submits the request. `Esc`
+before submission cancels without launching a terminal. **Check existing attempt** looks up an
+unconfirmed launch by its original request, including after reopening the client. Looking it up
+never starts a replacement. If the outcome is still unknown, do not repeat the launch.
+
+The manager can return to the exact pane already attached. It refuses a fresh interactive attach
+when Core cannot guard against a replacement program at the same address. Shell creation runs on
+the directly connected Core; machines reached through that Core and agent profiles require a
+supported, authorized launch route. These limits do not change the existing Herdr bindings.
+
 ## Scrolling a pane
 
 `PageUp` and `PageDown` page the focused pane's scrollback by one pane height when the program does

@@ -31,6 +31,11 @@ pub(crate) enum NavigatorTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    NewSession,
+    RecoverSession {
+        core: String,
+        request: String,
+    },
 }
 
 #[derive(Debug)]
@@ -54,6 +59,9 @@ pub(crate) struct NavigatorState {
     pub(crate) selected: Option<NavigatorTarget>,
     pub(crate) scroll: usize,
     pub(crate) filter: Option<NavigatorFilter>,
+    pub(crate) session_manager: bool,
+    /// Absent when the durable attempt ledger could not be read.
+    pub(crate) recovery: Option<Vec<crate::operations::session::Recoverable>>,
 }
 
 pub(crate) fn navigator_rows(
@@ -81,6 +89,44 @@ pub(crate) fn navigator_rows(
     let federated = endpoints.len() > 1;
     let depth_offset = u8::from(federated);
     let mut rows = Vec::new();
+    if navigator.session_manager && !filtering {
+        rows.push(NavigatorRow {
+            depth: 0,
+            label: "+ New session".into(),
+            meta: String::new(),
+            detail: "Review a new shell on a connected Core target".into(),
+            agent: None,
+            status: None,
+            stale: false,
+            current: false,
+            target: NavigatorTarget::NewSession,
+        });
+    }
+    if navigator.session_manager && navigator.filter.is_none() {
+        for entry in navigator.recovery.as_deref().unwrap_or_default() {
+            let address = entry.address.as_deref().unwrap_or("");
+            if !text(entry.request()) && !text(address) {
+                continue;
+            }
+            rows.push(NavigatorRow {
+                depth: 0,
+                label: "Check existing attempt".into(),
+                meta: crate::sidebar::text::clean(address),
+                detail: format!(
+                    "Request {}; does not launch a shell",
+                    crate::sidebar::text::clean(entry.request())
+                ),
+                agent: None,
+                status: None,
+                stale: false,
+                current: false,
+                target: NavigatorTarget::RecoverSession {
+                    core: entry.core().to_owned(),
+                    request: entry.request().to_owned(),
+                },
+            });
+        }
+    }
 
     for endpoint in endpoints {
         let stale = endpoint.status != ClientEndpointStatus::Online;
@@ -248,6 +294,7 @@ pub(crate) fn navigator_selected_index(
 ) -> Option<usize> {
     match navigator.selected.as_ref() {
         Some(target) => rows.iter().position(|row| row.target == *target),
+        None if navigator.session_manager => None,
         None => rows
             .iter()
             .position(|row| matches!(row.target, NavigatorTarget::Pane { .. }))

@@ -197,9 +197,13 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             };
             Ok(Outcome::Put { terminal, path })
         }
-        Action::Edit(_) | Action::Create(_) | Action::Close { .. } | Action::Forget { .. } => {
-            unreachable!("dispatched in rpc::run")
-        }
+        Action::Edit(_)
+        | Action::Create(_)
+        | Action::CreateSession(_)
+        | Action::ReconcileSession { .. }
+        | Action::PlaceSession(_)
+        | Action::Close { .. }
+        | Action::Forget { .. } => unreachable!("dispatched in rpc::run"),
     }
 }
 

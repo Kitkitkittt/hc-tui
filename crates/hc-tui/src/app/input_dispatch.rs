@@ -19,6 +19,8 @@ impl App {
         match ev {
             UiEvent::Resize { cols, rows } => {
                 self.area = (cols, rows);
+                self.dialog_hits = Default::default();
+                self.navigator_hits = Default::default();
                 self.popup_resize();
                 if let Some(geometry) = crate::mouse_geometry::HostGeometry::current() {
                     let pitch = (

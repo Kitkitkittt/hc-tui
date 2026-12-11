@@ -67,6 +67,12 @@ pub struct Document {
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub active: BTreeMap<String, String>,
+    /// Saved layout profile per workspace, keyed by the exact machine-scoped
+    /// `project::layout_key` of the workspace id. Absent (or `Classic`) keeps
+    /// the published tree and its manual ratios; a named profile is derived at
+    /// read time and never replaces the canonical tree.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, crate::layout::LayoutProfile>,
     #[serde(default)]
     pub closed: BTreeMap<String, u64>,
     #[serde(default)]
@@ -85,6 +91,7 @@ impl Default for Document {
             active: BTreeMap::new(),
             closed: BTreeMap::new(),
             adoptions: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -136,8 +143,25 @@ pub struct TabLayout {
     pub zoomed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The saved workspace profile this tab draws under (Classic when unset).
+    /// Derived on projection; never stored per tab.
+    #[serde(skip)]
+    pub profile: crate::layout::LayoutProfile,
+    /// The tree the profile draws for this tab's members: the profile applied
+    /// over `root`'s live membership. `root` stays canonical so every layout
+    /// edit rebases on the saved manual geometry.
+    #[serde(skip)]
+    pub presentation: Option<Tree>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl TabLayout {
+    /// The tree a frame, a focus key or a split hit resolves against: the
+    /// profile's presentation when one is drawn, else the canonical root.
+    pub fn view_root(&self) -> Option<&Tree> {
+        self.presentation.as_ref().or(self.root.as_ref())
+    }
 }
 
 /// Stable labels allocated by a CAS before promoting a cwd-only group.
