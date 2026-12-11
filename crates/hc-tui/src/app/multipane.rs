@@ -128,10 +128,16 @@ impl App {
         else {
             return self.focused.iter().cloned().collect();
         };
-        if let Some(zoomed) = &tab.zoomed {
-            return vec![zoomed.clone()];
+        let root = tab.view_root();
+        if let Some(zoomed) = root.and_then(|root| {
+            self.shell_state.zoomed_terminal(
+                self.projection.snapshot.focused_tab_id.as_deref(),
+                |id| root.terminals().iter().any(|member| member == id),
+            )
+        }) {
+            return vec![zoomed.to_owned()];
         }
-        tab.root.as_ref().map(|r| r.terminals()).unwrap_or_default()
+        root.map(|r| r.terminals()).unwrap_or_default()
     }
 
     pub(super) fn sync_observers(&mut self) {

@@ -13,7 +13,10 @@
 //!
 //! Covers: idle start, two terminals in the sidebar, attach + echo,
 //! pane switching, tab and split creation, an OSC 7501 status word in
-//! the sidebar, and a clean detach with restored terminal modes.
+//! the sidebar, and a clean detach with restored terminal modes. A second
+//! test covers the opt-in session manager's explicit shell creation; it
+//! uses its own scratch core and XDG config, so the default smoke never
+//! reads a session binding.
 
 #![cfg(unix)]
 
@@ -32,6 +35,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "real_core_smoke/session_manager.rs"]
+mod session_manager;
 
 /// Geometry big enough for sidebar plus a usable pane.
 const COLS: u16 = 120;
@@ -284,6 +290,39 @@ async fn settle(tui: &Tui, vt: &mut Vt, dur: Duration) {
     }
 }
 
+/// `prefix+q`, then wait for the child to exit and assert its modes came
+/// back. Every detach in this suite goes through this one definition.
+async fn detach(tui: &mut Tui) {
+    tui.type_keys(b"\x02q"); // prefix+q
+    let deadline = Instant::now() + DEADLINE;
+    let status = loop {
+        match tui.child.try_wait().expect("try_wait") {
+            Some(status) => break status,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "hc-tui did not exit after detach"
+                );
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    };
+    assert!(status.success(), "hc-tui exited with {status}");
+    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+    unsafe {
+        assert_eq!(libc::tcgetattr(tui.slave.as_raw_fd(), &mut modes), 0);
+    }
+    assert_eq!(
+        (modes.c_lflag, modes.c_iflag, modes.c_oflag),
+        (
+            tui.initial_modes.c_lflag,
+            tui.initial_modes.c_iflag,
+            tui.initial_modes.c_oflag
+        ),
+        "terminal modes were not restored on detach"
+    );
+}
+
 /// Type `keys` at whichever pane is focused until `terminal.read` on
 /// `names` reports `needle`, retyping while the attach may still be
 /// opening. Returns the terminal that received the input.
@@ -436,34 +475,7 @@ async fn real_core_smoke() {
     .await;
 
     // 7. Detach: clean exit, restored modes.
-    tui.type_keys(b"\x02q"); // prefix+q
-    let deadline = Instant::now() + DEADLINE;
-    let status = loop {
-        match tui.child.try_wait().expect("try_wait") {
-            Some(status) => break status,
-            None => {
-                assert!(
-                    Instant::now() < deadline,
-                    "hc-tui did not exit after detach"
-                );
-                tokio::time::sleep(POLL).await;
-            }
-        }
-    };
-    assert!(status.success(), "hc-tui exited with {status}");
-    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
-    unsafe {
-        assert_eq!(libc::tcgetattr(tui.slave.as_raw_fd(), &mut modes), 0);
-    }
-    assert_eq!(
-        (modes.c_lflag, modes.c_iflag, modes.c_oflag),
-        (
-            tui.initial_modes.c_lflag,
-            tui.initial_modes.c_iflag,
-            tui.initial_modes.c_oflag
-        ),
-        "terminal modes were not restored on detach"
-    );
+    detach(&mut tui).await;
 
     drop(client);
     drop(tui);

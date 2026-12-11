@@ -126,6 +126,26 @@ pub(super) async fn run(
             "doc.set",
             "terminal.keep",
         ],
+        // The reviewed launch validates against a fresh document and scans
+        // the workflow label before the intent is claimed; a promotion also
+        // adopts, labels and keeps through the ordinary agreement.
+        Action::CreateSession(request) => {
+            if request.creation.promotion.is_some() {
+                &[
+                    "doc.get",
+                    "doc.set",
+                    "terminal.run",
+                    "terminal.list",
+                    "terminal.get",
+                    "terminal.label",
+                    "terminal.keep",
+                ]
+            } else {
+                &["doc.get", "doc.set", "terminal.run", "terminal.list"]
+            }
+        }
+        Action::ReconcileSession { .. } => &["doc.get", "doc.set", "terminal.get", "terminal.list"],
+        Action::PlaceSession(_) => &["doc.get", "doc.set", "terminal.get"],
     };
     for method in required {
         if let Some(reason) = client.explain_unavailable(method) {
@@ -288,6 +308,16 @@ pub(super) async fn run(
             }
             Ok(last.map_or(Outcome::Done, |w| Outcome::Written(Box::new(w))))
         }
+        action @ (Action::CreateSession(_)
+        | Action::ReconcileSession { .. }
+        | Action::PlaceSession(_)) => match action {
+            Action::CreateSession(request) => super::session_rpc::run(client, *request).await,
+            Action::ReconcileSession { identity } => {
+                super::session_rpc::reconcile(client, *identity).await
+            }
+            Action::PlaceSession(place) => super::session_rpc::place_existing(client, *place).await,
+            _ => unreachable!("matched above"),
+        },
         action => rpc_actions::run_action(client, action).await,
     }
 }
@@ -322,7 +352,7 @@ pub(super) async fn rm_after_kill(client: &Client, terminal: &str) -> Result<(),
     }
 }
 
-fn validate_creation(creation: &Creation, document: &Document) -> Result<(), String> {
+pub(super) fn validate_creation(creation: &Creation, document: &Document) -> Result<(), String> {
     let mut probe = document.clone();
     let mut edit = creation.edit.clone();
     match &mut edit.change {

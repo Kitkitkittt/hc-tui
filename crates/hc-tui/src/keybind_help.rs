@@ -228,10 +228,18 @@ pub(crate) fn keybind_help_groups(
                 .collect(),
         ));
     }
-    groups.push((
-        "hc-tui",
-        vec![entry(binding_label(&keybinds.update), "update")],
-    ));
+    let mut additions = vec![entry(binding_label(&keybinds.update), "update")];
+    for (bindings, label) in [
+        (&keybinds.layout_profile_picker, "choose workspace layout"),
+        (&keybinds.next_layout_profile, "next workspace layout"),
+        (&keybinds.previous_layout_profile, "previous workspace layout"),
+        (&keybinds.session_manager, "manage sessions"),
+    ] {
+        if let Some(keys) = bindings.label() {
+            additions.push(entry(keys, label));
+        }
+    }
+    groups.push(("hc-tui", additions));
     groups
 }
 

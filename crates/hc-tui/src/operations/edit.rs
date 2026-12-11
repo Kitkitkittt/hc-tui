@@ -45,6 +45,12 @@ pub enum Change {
         terminal: String,
         name: String,
     },
+    /// Save the workspace's layout profile. This writes one per-workspace
+    /// preference and nothing else: no pane is spawned, closed or reordered,
+    /// the published tree keeps its manual ratios, and focus, scrollback and
+    /// attach identity are untouched. `Classic` removes the preference, so the
+    /// workspace falls back to that same published tree.
+    Profile(crate::layout::LayoutProfile),
     MoveTab {
         tab_id: String,
         direction: isize,
@@ -125,9 +131,6 @@ impl Edit {
                 let id = find(terminal).ok_or("Pane no longer exists")?;
                 layout.focus_pane(id);
                 focus = Some(terminal.clone());
-                if tab.zoomed.is_some() {
-                    tab.zoomed = Some(terminal.clone());
-                }
             }
             Change::Split {
                 target,
@@ -151,7 +154,9 @@ impl Edit {
                     ids.insert(id, terminal.clone());
                     layout.focus_pane(id);
                 }
-                tab.zoomed = zoomed.then(|| terminal.clone());
+                // The pane command's `zoomed` overlay is transient client
+                // geometry: the split and focus persist, the overlay does not.
+                let _ = zoomed;
                 focus = Some(terminal.clone());
             }
             Change::Swap { first, second } => {
@@ -185,11 +190,10 @@ impl Edit {
             }
             Change::Zoom(terminal) => {
                 find(terminal).ok_or("Pane no longer exists")?;
-                tab.zoomed = if tab.zoomed.as_ref() == Some(terminal) {
-                    None
-                } else {
-                    Some(terminal.clone())
-                };
+                // Zoom is transient client geometry: the stored document
+                // only records which pane the operator looked at, never an
+                // overlay that a relaunch would reapply.
+                tab.zoomed = None;
                 focus = Some(terminal.clone());
             }
             Change::Name(name) => tab.name = Some(name.clone()),
@@ -199,6 +203,18 @@ impl Edit {
                 ids = mapping;
                 tab.name = Some(name.clone());
                 focus = Some(terminal.clone());
+            }
+            Change::Profile(profile) => {
+                // Classic keeps the published tree; a named profile is
+                // derived at read time. Only the per-workspace preference
+                // changes, so switching profiles never rewrites geometry,
+                // membership or zoom.
+                if *profile == crate::layout::LayoutProfile::Classic {
+                    document.profiles.remove(&self.space);
+                } else {
+                    document.profiles.insert(self.space.clone(), *profile);
+                }
+                return Ok(());
             }
             Change::MoveTab { .. } => unreachable!(),
         }
@@ -255,6 +271,9 @@ pub fn migrate(document: &mut Document, aliases: &[(String, String)]) {
                 .map(|(_, to)| to.clone())
                 .unwrap_or(active);
             document.active.entry(new.clone()).or_insert(mapped);
+        }
+        if let Some(profile) = document.profiles.get(old).copied() {
+            document.profiles.entry(new.clone()).or_insert(profile);
         }
     }
 }

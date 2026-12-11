@@ -62,6 +62,13 @@ impl App {
         // `reconcile_popups` sees the publish.
         self.close_stale_worker_popup();
         self.sync_float_focus();
+        // Transient zoom: arm a created pane once its tab is published, and
+        // drop an overlay whose terminal left the focused tab.
+        self.settle_transient_zoom();
+        // Keep the tab bar's `Z` marker: it reflects the effective transient
+        // zoom only, never persisted geometry, so parity outside persistence
+        // is unchanged.
+        self.mark_transient_zoom();
     }
 
     /// A watcher publish: refresh the projection + pane target policy.
@@ -78,6 +85,9 @@ impl App {
     /// tests can publish a synthetic `self.view` through the same path.
     pub(super) fn reconcile_published_view(&mut self) {
         self.fence_chrome_core();
+        if let Some(navigator) = self.navigator.as_mut().filter(|nav| nav.session_manager) {
+            navigator.recovery = crate::operations::session::recoverable(&self.view).ok();
+        }
         self.follow_shared_focus();
         self.focus_visible_worker_parent();
         // The dead pane's context survives the reprojection for the

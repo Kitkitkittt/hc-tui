@@ -36,4 +36,34 @@ pub(crate) struct ShellState {
     pub machine_diagnostics: crate::chrome::render::MachineDiagnostics,
     /// Split/pane border cells keyed by the last frame's layout.
     pub border_cache: crate::chrome::panes_draw::PaneBorderCache,
+    /// Transient zoom overlay: the pane shown over the whole tab. Client
+    /// geometry only — never written to the shared document, so a relaunch
+    /// never reapplies it. Keyed by tab id so a tab switch drops it.
+    pub zoom: Option<TransientZoom>,
+    /// A created terminal awaiting its published tab: armed as a transient
+    /// zoom once it appears, and only when that tab is the focused one, so an
+    /// async creation never zooms an unrelated workspace.
+    pub pending_zoom: Option<String>,
+}
+
+/// A transient zoom: which tab and terminal are shown full-tab. Size leases
+/// for the covered panes stay at their last allocation (see `runtime`).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TransientZoom {
+    pub tab: String,
+    pub terminal: String,
+}
+
+impl ShellState {
+    /// The terminal this frame shows over the whole tab, when a transient
+    /// zoom is armed for the focused tab and its terminal still exists.
+    pub fn zoomed_terminal(
+        &self,
+        tab: Option<&str>,
+        members: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        let zoom = self.zoom.as_ref()?;
+        (Some(zoom.tab.as_str()) == tab && members(&zoom.terminal))
+            .then_some(zoom.terminal.as_str())
+    }
 }

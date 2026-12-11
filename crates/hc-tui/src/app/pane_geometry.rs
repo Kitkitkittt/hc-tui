@@ -26,12 +26,19 @@ pub(super) fn pane_infos(app: &App, surface: Rect) -> Vec<PaneInfo> {
         .focused_tab_id
         .as_ref()
         .and_then(|id| app.projection.layouts.get(id));
-    if let Some(zoomed) = tab.and_then(|t| t.zoomed.as_ref()) {
+    if let Some(zoomed) = tab.and_then(|t| {
+        t.view_root().and_then(|root| {
+            app.shell_state.zoomed_terminal(
+                app.projection.snapshot.focused_tab_id.as_deref(),
+                |id| root.terminals().iter().any(|member| member == id),
+            )
+        })
+    }) {
         let multiple = tab
             .and_then(|t| t.root.as_ref())
             .is_some_and(|r| r.terminals().len() > 1);
         return vec![PaneInfo {
-            id: zoomed.clone(),
+            id: zoomed.to_owned(),
             rect: surface,
             borders: if app.shell.pane_borders.shows_borders(multiple)
                 && app.shell.pane_outer_borders
@@ -43,7 +50,7 @@ pub(super) fn pane_infos(app: &App, surface: Rect) -> Vec<PaneInfo> {
             is_focused: true,
         }];
     }
-    let infos = if let Some(root) = tab.and_then(|t| t.root.as_ref()) {
+    let infos = if let Some(root) = tab.and_then(|t| t.view_root()) {
         let (layout, ids) = root.layout(app.focused.as_deref());
         layout
             .panes(surface)
@@ -81,10 +88,13 @@ pub(super) fn split_borders(app: &App, surface: Rect) -> Vec<SplitBorder> {
     else {
         return vec![];
     };
-    if tab.zoomed.is_some() {
+    let zoomed = app.shell_state.zoom.as_ref().is_some_and(|zoom| {
+        Some(zoom.tab.as_str()) == app.projection.snapshot.focused_tab_id.as_deref()
+    });
+    if zoomed {
         return vec![];
     }
-    let Some(root) = &tab.root else {
+    let Some(root) = tab.view_root() else {
         return vec![];
     };
     root.layout(app.focused.as_deref())

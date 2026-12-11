@@ -35,10 +35,15 @@ pub(super) enum Target {
         created_ms: u64,
     },
     Close(Action),
+    WorkspaceTools,
 }
 pub(super) enum Body {
     Rename(Rename),
     Confirm(Confirm),
+    Profiles(super::profile_picker::ProfilePicker),
+    SessionDraft(Box<super::session_draft::SessionDraft>),
+    SessionReview(Box<super::session_draft::SessionReview>),
+    SessionInspect(super::session_manager::SessionInspect),
 }
 pub(super) struct Dialog {
     pub core: String,
@@ -50,6 +55,7 @@ impl App {
     pub(super) fn open_dialog(&mut self, target: Target, body: Body) {
         self.release_pane_mouse();
         self.chrome_drag = None;
+        self.dialog_hits = Default::default();
         self.dialog = Some(Dialog {
             core: self
                 .view
@@ -263,8 +269,16 @@ impl App {
     }
     pub(super) fn insert_dialog_text(&mut self, text: &str) -> bool {
         if let Some(dialog) = &mut self.dialog {
-            if let Body::Rename(rename) = &mut dialog.body {
-                rename.input.insert(text);
+            match &mut dialog.body {
+                Body::Rename(rename) => {
+                    rename.input.insert(text);
+                }
+                Body::SessionDraft(draft) => {
+                    if let Some(editor) = draft.editor() {
+                        editor.insert(text);
+                    }
+                }
+                _ => {}
             }
             true
         } else {
@@ -273,17 +287,49 @@ impl App {
     }
     pub(super) fn dialog_key(&mut self, key: &input::TerminalKey) {
         let combo = crate::input::terminal_key_of(key);
+        if matches!(combo.code, KeyCode::Enter | KeyCode::Esc)
+            && (key.input.action != hc_vt::Action::Press || !combo.modifiers.is_empty())
+            && self.dialog.as_ref().is_some_and(Dialog::requires_view)
+        {
+            return;
+        }
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.body, Body::SessionReview(_)))
+            && combo.code != KeyCode::Esc
+        {
+            if combo.code == KeyCode::Char('y')
+                && combo.modifiers.is_empty()
+                && key.input.action == hc_vt::Action::Press
+            {
+                self.save_dialog();
+            }
+            return;
+        }
         if combo.code == KeyCode::Enter {
             self.save_dialog();
             return;
         }
         if combo.code == KeyCode::Esc {
-            if self
-                .dialog
-                .take()
-                .is_some_and(|d| matches!(d.body, Body::Confirm(_)))
-            {
-                self.enter_workspace_picker();
+            self.cancel_dialog(true);
+            return;
+        }
+        if let Some(Dialog {
+            body: Body::SessionDraft(draft),
+            ..
+        }) = &mut self.dialog
+        {
+            draft.key(key);
+            return;
+        }
+        if let Some(Dialog {
+            body: Body::Profiles(picker),
+            ..
+        }) = &mut self.dialog
+        {
+            if combo.modifiers.is_empty() {
+                picker.move_selection(combo.code);
             }
             return;
         }
@@ -304,6 +350,12 @@ impl App {
         }
     }
     fn save_dialog(&mut self) {
+        // A review is not actionable until its confirmation control has drawn.
+        if self.dialog.as_ref().is_some_and(Dialog::requires_view)
+            && self.dialog_hits.primary.is_empty()
+        {
+            return;
+        }
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -314,6 +366,22 @@ impl App {
         let name = match dialog.body {
             Body::Rename(rename) => rename.input.trim().to_owned(),
             Body::Confirm(_) => String::new(),
+            Body::Profiles(picker) => {
+                self.apply_layout_picker(picker);
+                return;
+            }
+            Body::SessionDraft(draft) => {
+                self.review_session(draft);
+                return;
+            }
+            Body::SessionReview(review) => {
+                self.submit_session(*review);
+                return;
+            }
+            Body::SessionInspect(inspect) => {
+                self.resume_managed_session(inspect);
+                return;
+            }
         };
         let action = match dialog.target {
             Target::NewTab(mut creation, default) => {
@@ -404,6 +472,7 @@ impl App {
                 }
                 Some(action)
             }
+            Target::WorkspaceTools => None,
         };
         if let Some(action) = action {
             self.submit_action(action);
@@ -415,11 +484,11 @@ impl App {
         }
         let pos = ratatui::layout::Position::new(mouse.col, mouse.row);
         if !self.dialog_hits.area.contains(pos) {
-            self.dialog = None;
+            self.cancel_dialog(false);
             return;
         }
         if self.dialog_hits.cancel.contains(pos) {
-            self.dialog = None;
+            self.cancel_dialog(false);
             return;
         }
         if self.dialog_hits.primary.contains(pos) {
@@ -432,8 +501,18 @@ impl App {
             {
                 rename.input.clear();
             }
-        } else {
+        } else if !self.dialog.as_ref().is_some_and(Dialog::requires_view) {
             self.dialog = None;
+        }
+    }
+
+    fn cancel_dialog(&mut self, keyboard: bool) {
+        if let Some(dialog) = self.dialog.take() {
+            if dialog.is_session() {
+                self.open_session_manager();
+            } else if keyboard && matches!(dialog.body, Body::Confirm(_)) {
+                self.enter_workspace_picker();
+            }
         }
     }
 }
@@ -467,6 +546,10 @@ impl App {
                 &self.shell.palette,
                 self.shell.popup_shadow,
             ),
+            Body::Profiles(picker) => self.render_layout_picker(buf, picker),
+            Body::SessionDraft(draft) => self.render_session_draft(buf, draft),
+            Body::SessionReview(review) => self.render_session_review(buf, review),
+            Body::SessionInspect(inspect) => self.render_session_inspect(buf, inspect),
         }
         .unwrap_or_default();
         let pos = self
@@ -481,5 +564,18 @@ impl App {
             shape: hc_vt::CursorShape::Default,
             blinking: true,
         };
+    }
+}
+
+impl Dialog {
+    fn is_session(&self) -> bool {
+        matches!(
+            self.body,
+            Body::SessionDraft(_) | Body::SessionReview(_) | Body::SessionInspect(_)
+        )
+    }
+
+    fn requires_view(&self) -> bool {
+        self.is_session() || matches!(self.body, Body::Profiles(_))
     }
 }

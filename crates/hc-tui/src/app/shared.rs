@@ -64,37 +64,8 @@ impl App {
             }
             Some(Ok(Outcome::Put { terminal, path })) => self.on_image_put(&terminal, &path),
             Some(Ok(Outcome::Done)) => {}
-            Some(Ok(Outcome::Written(written)))
-                if self
-                    .view
-                    .core
-                    .as_ref()
-                    .is_some_and(|c| c.id == written.core) =>
-            {
-                let current = self
-                    .view
-                    .documents
-                    .get(&key())
-                    .map(|d| d.version)
-                    .unwrap_or(0);
-                if written.version >= current {
-                    let stored = Arc::new(Document {
-                        value: serde_json::to_value(written.document).expect("finite layout"),
-                        version: written.version,
-                        ..Default::default()
-                    });
-                    self.layout_confirmed = Some((written.core, Arc::clone(&stored)));
-                    self.view.documents_mut().insert(key(), stored);
-                }
-                if let Some(terminal) = written.created {
-                    let observed = self.view.inventory.get(&terminal);
-                    self.command_overlay = Some(popup::CommandOverlay {
-                        terminal,
-                        created_ms: observed.map(|t| t.created_ms),
-                        seen: observed.is_some(),
-                    });
-                }
-            }
+            Some(Ok(Outcome::Written(written))) => self.accept_layout_write(*written),
+            Some(Ok(Outcome::Session(result))) => self.on_session_result(*result),
             Some(Err(error)) => {
                 // A failed `terminal.run` leaves the pending popup armed
                 // forever, swallowing input — clear it. A misattributed
@@ -107,9 +78,33 @@ impl App {
                 self.pending_actions = 0;
                 self.show_notice("Action failed", "The action worker stopped");
             }
-            _ => {}
         }
         self.reconcile_published_view();
+    }
+
+    pub(super) fn accept_layout_write(&mut self, written: crate::operations::Written) {
+        if self.view.core.as_ref().is_none_or(|core| core.id != written.core) {
+            return;
+        }
+        let current = self.view.documents.get(&key()).map_or(0, |doc| doc.version);
+        if written.version >= current {
+            let stored = Arc::new(Document {
+                value: serde_json::to_value(written.document).expect("finite layout"),
+                version: written.version,
+                ..Default::default()
+            });
+            self.layout_confirmed = Some((written.core, Arc::clone(&stored)));
+            self.view.documents_mut().insert(key(), stored);
+        }
+        if let Some(terminal) = written.created {
+            self.set_layout_zoom(terminal.clone());
+            let observed = self.view.inventory.get(&terminal);
+            self.command_overlay = Some(popup::CommandOverlay {
+                terminal,
+                created_ms: observed.map(|t| t.created_ms),
+                seen: observed.is_some(),
+            });
+        }
     }
 
     pub(super) fn retain_confirmed_layout(&mut self) {

@@ -51,6 +51,17 @@ impl App {
         self.navigator = Some(navigator);
     }
 
+    pub(super) fn open_session_manager(&mut self) {
+        self.release_pane_mouse();
+        self.chrome_drag = None;
+        self.navigator_hits = Default::default();
+        self.navigator = Some(NavigatorState {
+            session_manager: true,
+            recovery: crate::operations::session::recoverable(&self.view).ok(),
+            ..Default::default()
+        });
+    }
+
     /// `move_navigator_selection`: arrows, j/k, ctrl-d/u and the wheel
     /// all step the selection through the flat row list.
     pub(super) fn move_navigator_selection(&mut self, delta: isize) {
@@ -66,9 +77,12 @@ impl App {
             navigator.selected = None;
             return;
         }
-        let selected = navigator_selected_index(&rows, navigator).unwrap_or(0);
-        let next =
-            (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
+        let next = match navigator_selected_index(&rows, navigator) {
+            Some(selected) => (selected as isize + delta)
+                .clamp(0, rows.len().saturating_sub(1) as isize) as usize,
+            None if delta < 0 => rows.len() - 1,
+            None => 0,
+        };
         navigator.selected = Some(rows[next].target.clone());
     }
 
@@ -147,10 +161,15 @@ impl App {
         let Some(target) = target else {
             return;
         };
+        if navigator.session_manager {
+            self.select_managed_session(target);
+            return;
+        }
         let endpoint_id = match &target {
             NavigatorTarget::Machine { endpoint_id }
             | NavigatorTarget::Workspace { endpoint_id, .. }
             | NavigatorTarget::Pane { endpoint_id, .. } => endpoint_id.clone(),
+            NavigatorTarget::NewSession | NavigatorTarget::RecoverSession { .. } => return,
         };
         let online = self.endpoint_is_online(&endpoint_id);
         if !online && !endpoint_id.is_local() {
@@ -185,6 +204,7 @@ impl App {
             NavigatorTarget::Pane { pane_id, .. } => {
                 self.focus_pane(pane_id);
             }
+            NavigatorTarget::NewSession | NavigatorTarget::RecoverSession { .. } => return,
         }
         self.navigator = None;
     }
@@ -198,6 +218,12 @@ impl App {
             .navigator
             .as_ref()
             .is_some_and(|navigator| navigator.search_focused);
+        if matches!(code, KeyCode::Enter | KeyCode::Esc)
+            && (key.input.action != hc_vt::Action::Press || !modifiers.is_empty())
+            && self.navigator.as_ref().is_some_and(|nav| nav.session_manager)
+        {
+            return;
+        }
         if code == KeyCode::Esc {
             if let Some(navigator) = self.navigator.as_mut() {
                 if navigator.search_focused {
@@ -210,6 +236,14 @@ impl App {
         }
         if code == KeyCode::Enter {
             self.accept_navigator_selection();
+            return;
+        }
+        if !search_focused
+            && modifiers == KeyModifiers::CONTROL
+            && code == KeyCode::Char('n')
+            && self.navigator.as_ref().is_some_and(|n| n.session_manager)
+        {
+            self.open_session_creation();
             return;
         }
         if search_focused {

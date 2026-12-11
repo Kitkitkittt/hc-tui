@@ -28,11 +28,16 @@ impl App {
             .iter()
             .position(|id| Some(id) == snapshot.focused_tab_id.as_ref())
             .unwrap_or(0);
-        let root = snapshot
+        let presented = snapshot
             .focused_tab_id
             .as_ref()
-            .and_then(|id| self.projection.layouts.get(id))
-            .and_then(|t| t.root.clone());
+            .and_then(|id| self.projection.layouts.get(id));
+        // Focus/swap navigation follows what the frame draws: the profile's
+        // presentation when one is active, else the canonical tree.
+        let root = presented.and_then(|t| t.view_root()).cloned();
+        // Manual resize and swap keep rebasing on the canonical tree: the
+        // layout edit reads `TabLayout.root`, which holds the saved splits
+        // and manual ratios, so a derived presentation never moves them.
         let direction = match action {
             A::FocusPaneLeft | A::SwapPaneLeft | A::ResizePaneLeft => Some(D::Left),
             A::FocusPaneDown | A::SwapPaneDown | A::ResizePaneDown => Some(D::Down),
@@ -205,7 +210,7 @@ impl App {
             }
             A::Zoom => {
                 if let Some(id) = focus {
-                    self.edit_layout(Change::Zoom(id));
+                    self.toggle_zoom(id);
                 }
             }
             A::EnterResizeMode => self.mode = Mode::Resize,

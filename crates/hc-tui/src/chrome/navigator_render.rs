@@ -72,7 +72,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         br.x + 2,
         br.y,
         br.width.saturating_sub(4),
-        " Go to ",
+        if n.session_manager { " Sessions " } else { " Go to " },
         Style::default().fg(p.accent).bg(bg),
     );
     let rows = navigator_rows(endpoints, active_endpoint_id, n);
@@ -105,11 +105,13 @@ pub(crate) fn render_navigator_overlay_with_shadow(
             "terminals"
         }
     );
+    let recovery_unknown = n.session_manager && n.recovery.is_none();
+    let count = if recovery_unknown { "Attempts unavailable" } else { &count };
     put_text(
         b,
         i.x,
         i.y,
-        i.width.saturating_sub(display_width(&count) + 1),
+        i.width.saturating_sub(display_width(count) + 1),
         &search,
         Style::default()
             .fg(if n.search_focused { p.text } else { p.overlay0 })
@@ -121,7 +123,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
             Rect::new(
                 i.x + 3,
                 i.y,
-                i.width.saturating_sub(4 + display_width(&count)),
+                i.width.saturating_sub(4 + display_width(count)),
                 1,
             ),
             &n.query,
@@ -130,7 +132,13 @@ pub(crate) fn render_navigator_overlay_with_shadow(
     } else {
         None
     };
-    put_right_text(b, i, i.y, &count, Style::default().fg(p.overlay0).bg(bg));
+    put_right_text(
+        b,
+        i,
+        i.y,
+        count,
+        Style::default().fg(if recovery_unknown { p.red } else { p.overlay0 }).bg(bg),
+    );
     put_text(
         b,
         i.x,
@@ -147,12 +155,13 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         i.width.saturating_sub(2 * pad_body_x),
         i.height.saturating_sub(5 + 2 * pad_body_y),
     );
-    let selected = navigator_selected_index(&rows, n).unwrap_or(0);
+    let selected = navigator_selected_index(&rows, n);
+    let pivot = selected.unwrap_or(0);
     let max = rows.len().saturating_sub(body.height as usize);
     let scroll = n
         .scroll
-        .max(selected.saturating_sub(body.height.saturating_sub(1) as usize))
-        .min(selected)
+        .max(pivot.saturating_sub(body.height.saturating_sub(1) as usize))
+        .min(pivot)
         .min(max);
     let metrics = ScrollMetrics {
         offset_from_bottom: max.saturating_sub(scroll),
@@ -181,12 +190,13 @@ pub(crate) fn render_navigator_overlay_with_shadow(
     {
         let rect = Rect::new(body.x, body.y + (ix - scroll) as u16, row_width, 1);
         row_hits.push((rect, r.target.clone()));
+        let selected = selected == Some(ix);
         let st = if r.stale {
             Style::default()
                 .fg(p.overlay0)
-                .bg(if ix == selected { p.surface0 } else { bg })
+                .bg(if selected { p.surface0 } else { bg })
                 .add_modifier(Modifier::DIM)
-        } else if ix == selected {
+        } else if selected {
             Style::default()
                 .fg(panel_contrast_fg(p))
                 .bg(p.accent)
@@ -250,7 +260,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
                 rect.y,
                 rect.right().saturating_sub(connector_x).min(2),
                 connector,
-                if r.stale || ix == selected {
+                if r.stale || selected {
                     st
                 } else {
                     st.fg(p.overlay0)
@@ -259,7 +269,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         }
         if let Some(status) = r.status {
             let prefix = format!("{indent}{current}");
-            let status_style = if r.stale || ix == selected {
+            let status_style = if r.stale || selected {
                 st
             } else {
                 Style::default().fg(status_color(status, p)).bg(bg)
@@ -272,7 +282,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
                 status_dot(status),
                 status_style,
             );
-            let meta_style = if r.stale || ix == selected {
+            let meta_style = if r.stale || selected {
                 st
             } else {
                 st.fg(p.overlay0)
@@ -318,7 +328,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
             } else {
                 format!("{glyph} {state}")
             };
-            let signal_style = if ix == selected {
+            let signal_style = if selected {
                 st
             } else {
                 Style::default().fg(color).bg(bg).add_modifier(if r.stale {
@@ -342,7 +352,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
     if let Some(track) = scrollbar {
         scroll::render_scrollbar_buffer(b, metrics, track, p.overlay0, p.overlay1, "▐");
     }
-    if let Some(r) = rows.get(selected) {
+    if let Some(r) = selected.and_then(|ix| rows.get(ix)) {
         put_text(
             b,
             i.x,
@@ -367,6 +377,8 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         i.width,
         if n.search_focused {
             " search type · move ↑↓/ctrl+n/p · open enter · back esc"
+        } else if n.session_manager {
+            " ↑↓/j/k select · / search · enter inspect · ctrl+n new · esc close"
         } else {
             " ↑↓/j/k rows · ←→ workspace · / search · a/b/w/i/d filter · enter open · esc close"
         },

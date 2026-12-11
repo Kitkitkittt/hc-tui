@@ -6,7 +6,11 @@ mod keep;
 mod rebase;
 mod rpc;
 mod rpc_actions;
+pub mod session;
+mod session_rpc;
 
+#[cfg(test)]
+mod session_tests;
 use crate::structure::Document;
 pub use edit::{Change, Edit, tab_key};
 use hc_proto::{terminal::RunParams, watch::OpenRpc};
@@ -87,6 +91,15 @@ pub struct Member {
 pub enum Action {
     Edit(Edit),
     Create(Box<Creation>),
+    /// An explicitly reviewed session launch (`session::review(...).submit()`).
+    /// One `terminal.run` per request; never replayed.
+    CreateSession(Box<session::SessionRequest>),
+    /// Settle a stored intent from the core's records. Never launches.
+    ReconcileSession {
+        identity: Box<session::Recoverable>,
+    },
+    /// Place an accepted existing terminal (`session::place`). Never launches.
+    PlaceSession(Box<session::PlaceRequest>),
     Close {
         terminals: Vec<(String, u64)>,
         memberships: BTreeMap<String, (String, String)>,
@@ -195,6 +208,8 @@ pub enum Outcome {
         terminal: String,
         path: String,
     },
+    /// A session submit or reconcile: its durable identity and status.
+    Session(Box<session::SessionResult>),
 }
 
 #[cfg(test)]

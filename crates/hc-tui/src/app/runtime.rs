@@ -29,13 +29,24 @@ impl App {
         // Zoom covers the rest of the focused tab: the reference resizes
         // only the zoomed pane, so each covered pane's lease stays alive
         // at its last allocation instead of dropping to headless size.
+        let zoomed = self
+            .projection
+            .snapshot
+            .focused_tab_id
+            .as_deref()
+            .is_some_and(|tab| {
+                self.shell_state
+                    .zoom
+                    .as_ref()
+                    .is_some_and(|zoom| zoom.tab == tab)
+            });
         let covered = self
             .projection
             .snapshot
             .focused_tab_id
             .as_ref()
+            .filter(|_| zoomed)
             .and_then(|id| self.projection.layouts.get(id))
-            .filter(|tab| tab.zoomed.is_some())
             .and_then(|tab| tab.root.as_ref())
             .map(|root| {
                 root.terminals()

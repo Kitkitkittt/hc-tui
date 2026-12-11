@@ -147,14 +147,15 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
         },
         &app.shell.palette,
     );
+    // Split drags only exist on the canonical tree: a profile's derived
+    // borders have no canonical split to resize, so they stay locked rather
+    // than being mapped onto a seam the operator cannot see.
     if app.shell.mouse_capture
         && let Some(tab) = app.projection.snapshot.focused_tab_id.as_ref()
-        && let Some(root) = app
-            .projection
-            .layouts
-            .get(tab)
-            .filter(|t| t.zoomed.is_none())
-            .and_then(|t| t.root.as_ref())
+        && !app.shell_state.zoom.as_ref().is_some_and(|zoom| &zoom.tab == tab)
+        && let Some(root) = app.projection.layouts.get(tab).and_then(|t| {
+            t.presentation.is_none().then_some(t.root.as_ref()).flatten()
+        })
     {
         let frames = pane_infos.iter().map(|p| p.rect).collect::<Vec<_>>();
         app.hit_map.pane_splits = root

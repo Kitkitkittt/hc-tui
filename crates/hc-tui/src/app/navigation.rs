@@ -25,6 +25,9 @@ impl App {
                 self.enter_copy_mode();
             }
             A::OpenNavigator => self.open_navigator_overlay(),
+            A::OpenLayoutProfiles => self.open_layout_profiles(),
+            A::CycleLayoutProfile { forward } => self.cycle_layout_profile(forward),
+            A::OpenSessionManager => self.open_session_manager(),
             A::WorkspacePicker => self.enter_workspace_picker(),
             // Workspace-level actions don't require a focused workspace to
             // exist (new_workspace is valid with an empty shell too).

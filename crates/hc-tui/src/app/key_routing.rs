@@ -250,7 +250,7 @@ impl App {
             return None;
         }
         if self.dialog.is_some() {
-            self.dialog_key(&press);
+            self.dialog_key(key);
             return None;
         }
         if self.menu.is_some() {
@@ -266,7 +266,7 @@ impl App {
             return None;
         }
         if self.navigator.is_some() {
-            self.handle_navigator_key(&press);
+            self.handle_navigator_key(key);
             return None;
         }
         if self.update_modal.is_some() {
