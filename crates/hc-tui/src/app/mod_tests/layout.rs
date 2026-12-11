@@ -147,3 +147,60 @@ async fn cached_observer_keeps_one_shot_cursor_and_palette_across_switching() {
         assert_eq!(frame.kind, Kind::Credit);
     }
 }
+
+#[tokio::test]
+async fn shared_focus_follows_exact_revision_once_and_never_by_document_version() {
+    // Two panes on one tab; this client holds t2 while another client's
+    // document may name t1.
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    pending(&mut app);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
+    let key = crate::project::layout_key(None, &tab);
+    let split = json!({"type":"split","vertical":true,"ratio":0.25,
+        "first":{"type":"pane","terminal":"t1"},
+        "second":{"type":"pane","terminal":"t2"}});
+    let publish = |app: &mut App, focus: &str, revision: u64, version: u64| {
+        let mut tabs = serde_json::Map::new();
+        tabs.insert(key.clone(), json!({ "root": &split }));
+        let mut value = json!({"schema":1,"focus":focus,"focus_revision":revision});
+        value["tabs"] = serde_json::Value::Object(tabs);
+        app.view.documents_mut().insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(Document {
+                value,
+                version,
+                ..Default::default()
+            }),
+        );
+        app.reconcile_published_view();
+    };
+
+    // A legacy document (no revision) still follows its target change.
+    publish(&mut app, "t1", 0, 3);
+    assert_eq!(
+        app.focused.as_deref(),
+        Some("t1"),
+        "a legacy target change is still followed"
+    );
+    app.focused = Some("t2".into());
+
+    // An explicit re-focus of the same target advances the revision, so it
+    // lands once even though the address did not change.
+    publish(&mut app, "t1", 1, 4);
+    assert_eq!(app.focused.as_deref(), Some("t1"));
+    app.focused = Some("t2".into());
+
+    // A newer publication that keeps the same revision and target (an
+    // unrelated tree or profile write) never replays the adopted focus.
+    publish(&mut app, "t1", 1, 9);
+    assert_eq!(
+        app.focused.as_deref(),
+        Some("t2"),
+        "a newer unrelated publication never replays the same revision"
+    );
+}

@@ -147,16 +147,24 @@ fn known_words_keep_raw_sidebar_order_including_working_before_done() {
 
 #[test]
 fn lifecycle_uses_the_report_not_the_terminal_title() {
-    let mut term = agent("t1", "working");
-    term.title = "Idle · Example".into();
-    term.status = Some(record("working", "example-agent", "Doing work"));
+    for app in ["example-agent", "agy"] {
+        let mut term = agent("t1", "working");
+        term.title = "Idle · Example".into();
+        term.status = Some(record("working", app, "Doing work"));
 
-    let live = endpoint_snapshot(&[&term], Some("t1"), 1, 1);
-    assert_eq!(live.agents[0].agent_status, AgentStatus::Working);
-    assert_eq!(live.agents[0].display_agent.as_deref(), Some("example-agent"));
+        let live = endpoint_snapshot(&[&term], Some("t1"), 1, 1);
+        let row = &live.agents[0];
+        assert_eq!(row.agent_status, AgentStatus::Working);
+        assert_eq!(row.display_agent.as_deref(), Some(app));
+        assert_eq!(row.title.as_deref(), Some("Doing work"));
+        assert_eq!(row.terminal_title.as_deref(), Some("Idle · Example"));
 
-    term.state = "finished".into();
-    term.reason = Some("stopped_by_restart".into());
-    let finished = endpoint_snapshot(&[&term], None, 1, 2);
-    assert!(finished.agents.is_empty(), "a stopped PTY is not a current agent report");
+        term.state = "finished".into();
+        term.reason = Some("stopped_by_restart".into());
+        let finished = endpoint_snapshot(&[&term], None, 1, 2);
+        assert!(
+            finished.agents.is_empty(),
+            "a stopped PTY is not a current agent report"
+        );
+    }
 }

@@ -61,7 +61,7 @@ impl App {
             self.open_agent_context_menu(&pane_id, point);
             return;
         }
-        if !self.shell_state.sidebar_collapsed {
+        if !super::pane_geometry::effective_sidebar_collapsed(self) {
             let workspace_id = self
                 .hit_map
                 .workspaces
@@ -256,6 +256,10 @@ impl App {
                 tab_id,
                 workspace_id,
             } => {
+                if action == ContextMenuAction::LayoutProfile {
+                    self.open_layout_profiles_for(workspace_id, tab_id);
+                    return;
+                }
                 // The reference focuses the clicked tab before acting.
                 self.focus_tab(tab_id);
                 match action {
@@ -311,7 +315,9 @@ impl App {
                         self.split_pane(vertical);
                     }
                     ContextMenuAction::Zoom => {
-                        if let Some(tab_id) = &tab_id {
+                        if self.shell_state.zoom.is_transient() {
+                            self.toggle_zoom(pane_id.clone());
+                        } else if let Some(tab_id) = &tab_id {
                             self.edit_layout_on(
                                 workspace_id,
                                 tab_id,

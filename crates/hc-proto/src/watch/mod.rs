@@ -347,7 +347,7 @@ impl Watcher {
     /// The publish counter [`changed_since`](Self::changed_since)
     /// compares against.
     pub fn version(&self) -> u64 {
-        self.view().version
+        self.view.lock().unwrap_or_else(|p| p.into_inner()).version
     }
 
     /// Resolves once a publish with `version > seen` exists — including

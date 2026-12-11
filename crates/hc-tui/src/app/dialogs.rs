@@ -95,7 +95,7 @@ impl App {
                 }),
             );
         } else {
-            self.submit_action(Action::Create(Box::new(creation)));
+            self.review_shortcut_creation(creation);
         }
     }
     /// `new_workspace` binding: prompt with the derived label when
@@ -138,7 +138,7 @@ impl App {
                 }),
             );
         } else {
-            self.submit_action(Action::Create(Box::new(creation)));
+            self.review_shortcut_creation(creation);
         }
     }
 
@@ -360,6 +360,9 @@ impl App {
             return;
         };
         if self.view.core.as_ref().is_none_or(|c| c.id != dialog.core) {
+            if matches!(dialog.body, Body::SessionReview(_)) {
+                self.open_session_manager();
+            }
             self.show_notice("Action unavailable", "Core changed; reopen the dialog");
             return;
         }
@@ -388,7 +391,8 @@ impl App {
                 if let Change::NewTab { name: label, .. } = &mut creation.edit.change {
                     *label = if name == default { String::new() } else { name };
                 }
-                Some(Action::Create(creation))
+                self.review_shortcut_creation(*creation);
+                return;
             }
             Target::NewWorkspace(mut creation, suggested) => {
                 // Same rule as the reference: empty input or the derived
@@ -402,7 +406,8 @@ impl App {
                         adoption.name = suggested;
                     }
                 }
-                Some(Action::Create(creation))
+                self.review_shortcut_creation(*creation);
+                return;
             }
             Target::Workspace { key, mut proposal } => {
                 if name.is_empty() {
@@ -508,6 +513,11 @@ impl App {
 
     fn cancel_dialog(&mut self, keyboard: bool) {
         if let Some(dialog) = self.dialog.take() {
+            if let Body::SessionReview(review) = dialog.body {
+                review.reviewed_cancel();
+                self.open_session_manager();
+                return;
+            }
             if dialog.is_session() {
                 self.open_session_manager();
             } else if keyboard && matches!(dialog.body, Body::Confirm(_)) {

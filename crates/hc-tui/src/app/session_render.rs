@@ -29,40 +29,66 @@ fn text_row(buf: &mut Buffer, inner: Rect, offset: u16, text: &str, style: Style
     }
 }
 
-fn write_fields(
-    buf: &mut Buffer,
-    body: Rect,
-    rows: &[(&str, &str)],
-    style: Style,
-) -> bool {
-    let mut y = 0;
+/// Wrap one line to `width` cells without dropping a grapheme; `None` when a
+/// single grapheme cannot fit.
+fn wrap_line(line: &str, width: usize) -> Option<Vec<String>> {
+    if width == 0 {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let (mut left, mut column) = (0, 0);
+    for (i, glyph) in line.grapheme_indices(true) {
+        let cells = glyph.width();
+        if cells > width {
+            return None;
+        }
+        if column + cells > width {
+            lines.push(line[left..i].to_owned());
+            (left, column) = (i, 0);
+        }
+        column += cells;
+    }
+    lines.push(line[left..].to_owned());
+    Some(lines)
+}
+
+/// Each row as `label: value`, escaped and wrapped: the reviewed value must
+/// not look like a different path or ID.
+fn field_lines(rows: &[(&str, &str)], width: usize) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
     for (label, value) in rows {
-        // Escape instead of stripping: the reviewed value must not look like a different path or ID.
-        let line = format!("{label}: {value:?}");
-        let mut column = 0;
-        let mut left = 0;
-        let width = usize::from(body.width);
-        for (i, glyph) in line.grapheme_indices(true) {
-            let cells = glyph.width();
-            if cells > width {
-                return false;
-            }
-            if column + cells > width {
-                if y == body.height {
-                    return false;
-                }
-                text_row(buf, body, y, &line[left..i], style);
-                y += 1;
-                left = i;
-                column = 0;
-            }
-            column += cells;
-        }
-        if y == body.height {
-            return false;
-        }
-        text_row(buf, body, y, &line[left..], style);
-        y += 1;
+        lines.extend(wrap_line(&format!("{label}: {value:?}"), width)?);
+    }
+    Some(lines)
+}
+
+/// The distinct-launch heading and every unresolved id, one row each, in
+/// full. `None` rather than a partial list.
+fn id_lines(ids: &[String], width: usize) -> Option<Vec<String>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut lines = wrap_line("Distinct launch — not a resume of these:", width)?;
+    for id in ids {
+        lines.extend(wrap_line(&format!("  {id:?}"), width)?);
+    }
+    Some(lines)
+}
+
+/// The card's text body: below the title row, above the two hint/button rows.
+fn card_body(geom: PopupGeometry) -> Rect {
+    let inner = geom.inner;
+    Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 3)
+}
+
+/// Draw pre-wrapped lines only when the body holds every one of them: a card
+/// that cannot show them all enables no confirmation.
+fn write_lines(buf: &mut Buffer, body: Rect, lines: &[String], style: Style) -> bool {
+    if lines.len() > usize::from(body.height) {
+        return false;
+    }
+    for (y, line) in lines.iter().enumerate() {
+        text_row(buf, body, y as u16, line, style);
     }
     true
 }
@@ -98,7 +124,9 @@ impl App {
         primary: Option<&str>,
     ) -> DialogRender {
         let p = &self.shell.palette;
-        let buttons = row(geom.inner, &[15, 12], 1, geom.inner.height - 1);
+        // The widest label is the distinct confirmation; the card is wide
+        // enough to show it whole beside Esc.
+        let buttons = row(geom.inner, &[24, 12], 1, geom.inner.height - 1);
         let mut hits = DialogRender {
             area: geom.outer,
             cancel: buttons[1],
@@ -189,7 +217,11 @@ impl App {
             area,
             area.height - 3,
             detail.unwrap_or("Tab field · ←/→ choice"),
-            if detail.is_some() { style.fg(p.red) } else { style },
+            if detail.is_some() {
+                style.fg(p.red)
+            } else {
+                style
+            },
         );
         let mut hits = self.session_buttons(buf, geom, Some("Enter review"));
         hits.cursor = cursor;
@@ -203,25 +235,57 @@ impl App {
     ) -> Option<DialogRender> {
         let height = buf.area.height.saturating_sub(4).min(18);
         let geom = self.session_card(buf, height, "Create one shell?")?;
-        let creation = &review.creation;
-        let target = self.endpoint_label(&review.target.endpoint);
-        let cwd = creation.params.cwd.as_deref().unwrap_or("Core default");
-        let name = review.name();
-        let place = review.placement.label();
-        let mut fields = vec![
-            ("Target", target.as_str()),
-            ("Core", review.target.core_id.as_str()),
-            ("Directory", cwd),
-            ("Placement", place),
+        let label = self.endpoint_label(&review.target.endpoint);
+        let core = review.core_id().to_owned();
+        let cwd = review.cwd().unwrap_or("Core default").to_owned();
+        let placement = review.placement().label();
+        let ids = review.ids();
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("Target", label.as_str()),
+            ("Core", core.as_str()),
+            ("Directory", cwd.as_str()),
+            ("Placement", placement),
         ];
-        if let Some(anchor) = &review.anchor {
-            fields.push(("Current pane", anchor.address()));
+        let anchor = review.anchor.as_ref().map(|anchor| anchor.address());
+        if let Some(anchor) = anchor {
+            fields.push(("Current pane", anchor));
         }
+        let name = review.name();
         if !name.is_empty() {
             fields.push(("Name", name));
         }
-        let fits = self.render_session_fields(buf, geom, &fields);
-        Some(self.session_buttons(buf, geom, fits.then_some("y create")))
+        // A launch under unresolved attempts is labelled as intentionally
+        // distinct; every id it acknowledges follows the fields in full.
+        if review.distinct() {
+            fields.push(("Launch", "Distinct (not a resume)"));
+        }
+        let rows: Vec<(&str, &str)> = fields;
+        // empty-set card keeps the ordinary `y create`.
+        let body = card_body(geom);
+        let width = usize::from(body.width);
+        let style = text_style(&self.shell.palette);
+        let fits = match (field_lines(&rows, width), id_lines(ids, width)) {
+            (Some(mut lines), Some(ids)) => {
+                lines.extend(ids);
+                write_lines(buf, body, &lines, style)
+            }
+            _ => false,
+        };
+        if !fits {
+            text_row(
+                buf,
+                geom.inner,
+                geom.inner.height - 2,
+                "Resize to see every detail and id",
+                style.fg(self.shell.palette.red),
+            );
+        }
+        let primary = fits.then_some(if ids.is_empty() {
+            "y create"
+        } else {
+            "y create distinct"
+        });
+        Some(self.session_buttons(buf, geom, primary))
     }
 
     pub(super) fn render_session_inspect(
@@ -260,15 +324,15 @@ impl App {
         geom: PopupGeometry,
         fields: &[(&str, &str)],
     ) -> bool {
-        let inner = geom.inner;
-        let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 3);
         let style = text_style(&self.shell.palette);
-        let fits = write_fields(buf, body, fields, style);
+        let body = card_body(geom);
+        let fits = field_lines(fields, usize::from(body.width))
+            .is_some_and(|lines| write_lines(buf, body, &lines, style));
         if !fits {
             text_row(
                 buf,
-                inner,
-                inner.height - 2,
+                geom.inner,
+                geom.inner.height - 2,
                 "Resize to see all details",
                 style.fg(self.shell.palette.red),
             );

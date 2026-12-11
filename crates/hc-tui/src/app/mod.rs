@@ -49,9 +49,10 @@ pub(crate) mod popup;
 mod popup_selection;
 mod preferences;
 mod presentation;
-mod profile_picker;
 mod probe;
+mod profile_picker;
 mod reap;
+mod recovery_dialog;
 mod reload;
 mod routing;
 mod runtime;
@@ -77,6 +78,8 @@ mod word_selection;
 mod worker_popup;
 mod worker_popup_mouse;
 mod worker_popup_titlebar;
+mod workflow_fence;
+mod zoom;
 
 pub use input::UiEvent;
 pub use pane::{OpenAttach, PaneEv, Role, Spec};
@@ -176,13 +179,24 @@ pub struct App {
     take_control_hit: ratatui::layout::Rect,
     watcher: Watcher,
     pane: pane::Pane,
+    /// The latest publish's managed-shell gate — every owned pane carries
+    /// this exact `Arc`, re-installed before it may attach or resize.
+    fence: Option<Arc<workflow_fence::Fence>>,
+    /// Per-Core managed address pins: each Core keeps the set its last
+    /// publish retained, so switching away and back re-derives the same
+    /// fence instead of silently releasing a learned address. A publish
+    /// naming no Core never reads or writes this map; a switch to another
+    /// Core reads *its own* pins, never the previous Core's — evidence never
+    /// crosses an authority change — and an incomplete publish on the same
+    /// Core keeps its pins.
+    fence_retained: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pane_rx: mpsc::Receiver<PaneEv>,
     pane_tx: mpsc::Sender<PaneEv>,
     open_attach: OpenAttach,
     observers: std::collections::BTreeMap<String, pane::Pane>,
     size_leases: std::collections::BTreeMap<String, pane::Pane>,
     observer_mru: std::collections::VecDeque<String>,
-    layout_seen: Option<(String, u64)>,
+    layout_seen: Option<multipane::FocusStamp>,
     operations: Option<crate::operations::Store>,
     pending_actions: usize,
     layout_confirmed: Option<(String, Arc<hc_proto::watch::Document>)>,

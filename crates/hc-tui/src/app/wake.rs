@@ -114,6 +114,13 @@ impl App {
             .chain(self.copy_feedback_deadline)
             .chain(self.waiting_due)
             .chain(self.image_read.as_ref().map(|read| read.deadline))
+            .chain(
+                self.shell_state
+                    .zoom
+                    .pending
+                    .as_ref()
+                    .map(|zoom| zoom.expires_at),
+            )
             .chain(self.install_tick_deadline())
             .min()
     }

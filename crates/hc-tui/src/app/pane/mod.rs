@@ -312,6 +312,9 @@ pub struct Pane {
     sync_output: sync_output::SyncOutput,
     /// Attach attempts made (probe).
     pub attaches: u64,
+    /// The publish's creation-safety gate for managed shells: `None`
+    /// until the first publish, so ordinary panes carry no fence.
+    fence: Option<Arc<crate::app::workflow_fence::Fence>>,
 }
 
 /// What `cell_style` needs to reproduce the reference's
@@ -368,6 +371,7 @@ impl Pane {
             attach_history: crate::config::DEFAULT_ATTACH_HISTORY_LINES,
             sync_output: sync_output::SyncOutput::default(),
             attaches: 0,
+            fence: None,
         }
     }
 

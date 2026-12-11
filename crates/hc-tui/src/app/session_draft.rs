@@ -1,12 +1,26 @@
 //! Edit and review a shell request without sending any Core RPCs.
+//!
+//! The backend review is taken once, when the form becomes the review card,
+//! and the card stores that exact typed [`session::Review`] beside the
+//! target, anchor, placement and request id it was reviewed against. Its
+//! unresolved ids are therefore exactly the ones the operator must confirm;
+//! final `y` submits that same review and never regenerates it or widens the
+//! consent it recorded.
 use crossterm::event::KeyCode;
 
 use crate::{
     chrome::{snapshot::ClientEndpointId, text_editor::TextEditor},
-    operations::{Change, Creation},
+    operations::{
+        Change, Creation,
+        session::{self, Application, Review, ReviewDenied, Route, SessionRequest, SessionTarget},
+    },
 };
 
-use super::{App, input::TerminalKey};
+use super::{
+    App,
+    dialogs::{Body, Target},
+    input::TerminalKey,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CoreTarget {
@@ -36,7 +50,7 @@ pub(super) struct PlacementAnchor {
 }
 
 impl PlacementAnchor {
-    fn current(app: &App) -> Option<Self> {
+    pub(super) fn current(app: &App) -> Option<Self> {
         let terminal = app.view.inventory.get(app.focused.as_deref()?)?;
         if terminal.state != "live"
             || terminal.created_ms == 0
@@ -48,7 +62,9 @@ impl PlacementAnchor {
         let workspace = snap.focused_workspace_id.as_ref()?;
         let tab = snap.focused_tab_id.as_ref()?;
         if !snap.panes.iter().any(|pane| {
-            pane.pane_id == terminal.address && &pane.workspace_id == workspace && &pane.tab_id == tab
+            pane.pane_id == terminal.address
+                && &pane.workspace_id == workspace
+                && &pane.tab_id == tab
         }) {
             return None;
         }
@@ -60,6 +76,12 @@ impl PlacementAnchor {
             created_ms: terminal.created_ms,
             pid: terminal.pid,
         })
+    }
+    /// The anchor for an externally built [`Creation`](crate::operations::Creation):
+    /// the focused terminal's address is the split target a shortcut's
+    /// creation names.
+    fn for_terminal(app: &App, terminal: &str) -> Option<Self> {
+        Self::current(app).filter(|anchor| anchor.terminal == terminal)
     }
 
     pub fn matches(&self, app: &App) -> bool {
@@ -102,7 +124,13 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub const ALL: [Self; 5] = [Self::Program, Self::Target, Self::Placement, Self::Cwd, Self::Name];
+    pub const ALL: [Self; 5] = [
+        Self::Program,
+        Self::Target,
+        Self::Placement,
+        Self::Cwd,
+        Self::Name,
+    ];
     pub const LABEL_WIDTH: u16 = 11;
 
     pub fn label(self) -> &'static str {
@@ -128,28 +156,126 @@ pub(super) struct SessionDraft {
     pub error: Option<String>,
 }
 
+/// The reviewed launch card. It stores the exact typed backend [`Review`],
+/// taken once when the card opened, beside the direct-Core target, anchor and
+/// placement it was reviewed against. Its unresolved ids are the review's
+/// own, so the card shows exactly the set final `y` submits; a moved target,
+/// anchor or live id set reopens with nothing sent, and no second review is
+/// ever generated.
 pub(super) struct SessionReview {
-    pub request: String,
     pub target: CoreTarget,
     pub anchor: Option<PlacementAnchor>,
-    pub placement: Placement,
-    pub creation: Creation,
+    placement: Placement,
+    reviewed: Review,
 }
 
 impl SessionReview {
+    /// Wrap an already-taken backend [`Review`] with the direct-Core target
+    /// and anchor it was taken against. The `Review` is carried verbatim:
+    /// nothing here re-reads the view into a new one. `None` when the review
+    /// is not a local, ordinary placement this manager can place.
+    fn from_backend(
+        target: CoreTarget,
+        anchor: Option<PlacementAnchor>,
+        reviewed: Review,
+    ) -> Option<Self> {
+        let request = reviewed.request();
+        if !matches!(request.target.route, Route::Local) || request.target.core != target.broker_id
+        {
+            return None;
+        }
+        let placement = manager_placement(&request.creation)?;
+        Some(Self {
+            target,
+            anchor,
+            placement,
+            reviewed,
+        })
+    }
+
     pub fn name(&self) -> &str {
-        if let Some(adoption) = &self.creation.space_adoption {
+        let creation = &self.reviewed.request().creation;
+        if let Some(adoption) = &creation.space_adoption {
             &adoption.name
-        } else if let Change::NewTab { name, .. } = &self.creation.edit.change {
+        } else if let Change::NewTab { name, .. } = &creation.edit.change {
             name
         } else {
-            self.creation.params.name.as_deref().unwrap_or_default()
+            creation.params.name.as_deref().unwrap_or_default()
         }
+    }
+
+    pub fn core_id(&self) -> &str {
+        &self.target.core_id
+    }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.reviewed.request().creation.params.cwd.as_deref()
+    }
+
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// Every unresolved id this review acknowledged, sorted: the ones the
+    /// operator must see before an intentionally separate launch. The set
+    /// is the reviewed one; `y` can never add to it.
+    pub fn ids(&self) -> &[String] {
+        self.reviewed.acknowledged()
+    }
+
+    /// The distinct-launch card only when it must be shown: a review with no
+    /// unresolved id is the ordinary empty-set confirmation.
+    pub fn distinct(&self) -> bool {
+        !self.ids().is_empty()
+    }
+
+    /// Revalidate the reviewed facts against this watch/Core, and fail closed
+    /// when the live unresolved set is no longer exactly the one the card
+    /// showed. It never regenerates the review or widens consent.
+    pub fn still_reviewed(&self, app: &App) -> bool {
+        app.connected_core_target(&self.target.endpoint).as_ref() == Some(&self.target)
+            && self
+                .anchor
+                .as_ref()
+                .is_none_or(|anchor| anchor.matches(app))
+            && self.live_ids(app).is_some_and(|live| live == self.ids())
+    }
+
+    /// The unresolved ids on this review's core and route in the live view,
+    /// or `None` when the ledger cannot be read at all: unknown coverage is
+    /// never treated as an empty set.
+    fn live_ids(&self, app: &App) -> Option<Vec<String>> {
+        let request = self.reviewed.request();
+        let entries = session::recoverable(&app.view).ok()?;
+        let mut live: Vec<String> = entries
+            .into_iter()
+            .filter(|entry| {
+                entry.core() == request.target.core && entry.route() == &request.target.route
+            })
+            .map(|entry| entry.request().to_owned())
+            .collect();
+        live.sort();
+        Some(live)
+    }
+
+    /// Consume the stored review exactly once: the launch carries the
+    /// unresolved ids this card showed, and nothing else.
+    pub fn into_submit(self) -> crate::operations::Action {
+        self.reviewed.submit()
+    }
+
+    /// Decline: nothing is written, sent or launched.
+    pub fn reviewed_cancel(self) {
+        self.reviewed.cancel();
     }
 }
 
 fn step(index: usize, count: usize, forward: bool) -> usize {
-    let next = if forward { index + 1 } else { index + count - 1 };
+    let next = if forward {
+        index + 1
+    } else {
+        index + count - 1
+    };
     next % count
 }
 
@@ -270,6 +396,9 @@ impl SessionDraft {
         }
     }
 
+    /// Build the reviewed launch and take the backend [`session::review`]
+    /// now, so the card shows exactly the unresolved ids it carries. A
+    /// refusal keeps the form open; no review is stored and nothing is sent.
     pub fn review(&self, app: &App) -> Result<SessionReview, String> {
         if self.agent {
             return Err("Agent creation blocked: no approved execution route".into());
@@ -311,13 +440,141 @@ impl SessionDraft {
         } else if !name.is_empty() {
             creation.params.name = Some(name.to_owned());
         }
-        Ok(SessionReview {
-            request: super::creation::opaque_id()?,
-            target: target.clone(),
-            anchor: anchor.cloned(),
-            placement,
-            creation,
-        })
+        let request = super::creation::opaque_id()?;
+        let session = session_request(request, target, creation);
+        let reviewed = session::review(&app.view, session).map_err(denied_reason)?;
+        // The card keeps exactly the review it just took, against the target
+        // the form itself resolved; its placement labels that same creation.
+        SessionReview::from_backend(target.clone(), anchor.cloned(), reviewed)
+            .ok_or_else(|| "This review cannot be placed; reopen the form".to_owned())
+    }
+}
+
+/// The backend request a reviewed target, request id and creation form.
+fn session_request(request: String, target: &CoreTarget, creation: Creation) -> SessionRequest {
+    SessionRequest {
+        request,
+        target: SessionTarget {
+            core: target.broker_id.clone(),
+            route: route_of(target),
+        },
+        application: Application::Shell,
+        cwd: creation.params.cwd.clone().unwrap_or_default(),
+        creation,
+    }
+}
+
+/// The route this app's target names, exactly as the backend spells it.
+fn route_of(target: &CoreTarget) -> Route {
+    match target.endpoint {
+        ClientEndpointId::Local => Route::Local,
+        ClientEndpointId::Remote(_) => Route::Machine(target.core_id.clone()),
+    }
+}
+
+/// The operator-facing text for a refused review.
+fn denied_reason(denied: ReviewDenied) -> String {
+    match denied {
+        ReviewDenied::Fix(fields) => fields
+            .into_iter()
+            .map(|(field, reason)| format!("{field}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        ReviewDenied::Blocked(reason) => reason,
+        ReviewDenied::Existing(facts) => format!(
+            "Session already exists at {}; inspect it in Sessions instead",
+            facts.address
+        ),
+    }
+}
+
+impl App {
+    /// The distinct-consent seam for a plain workspace/tab/split shortcut
+    /// that already holds its own typed backend [`Review`] and the
+    /// direct-Core target and anchor it was taken against. Call it only for
+    /// a nonempty [`Review::acknowledged`]: an empty set is the shortcut's
+    /// own explicit confirmation and is submitted directly, never here.
+    ///
+    /// The `Review` is stored verbatim, so the card shows the exact ids its
+    /// own `y` submits after revalidating the target, anchor and live id set.
+    /// Escape consumes the review without dispatching it.
+    pub(super) fn confirm_distinct_session(
+        &mut self,
+        review: Review,
+        target: CoreTarget,
+        anchor: Option<PlacementAnchor>,
+    ) -> Result<(), String> {
+        if review.acknowledged().is_empty() {
+            return Err("This review has no unresolved attempts; submit it directly".into());
+        }
+        if target.machine().is_some() {
+            return Err("Remote shell creation blocked: Core cannot fence the destination".into());
+        }
+        if self.connected_core_target(&target.endpoint).as_ref() != Some(&target) {
+            return Err("Core target changed; review again".into());
+        }
+        if anchor.as_ref().is_some_and(|anchor| !anchor.matches(self)) {
+            return Err("Placement changed; review again".into());
+        }
+        let card = SessionReview::from_backend(target, anchor, review)
+            .ok_or("This review is not a local workspace, tab or split; review again")?;
+        self.open_dialog(Target::WorkspaceTools, Body::SessionReview(Box::new(card)));
+        Ok(())
+    }
+
+    /// Existing shell shortcuts supply the same review as the manager. The
+    /// shortcut or name confirmation consents only to the empty attempt set.
+    pub(super) fn review_shortcut_creation(&mut self, creation: Creation) {
+        let result = (|| {
+            if creation.params.on.is_some() {
+                return Err(session::REMOTE_BLOCKED.to_owned());
+            }
+            let target = self
+                .connected_core_target(&ClientEndpointId::Local)
+                .ok_or("Core target unavailable")?;
+            let placement = manager_placement(&creation).ok_or(
+                "This layout requires changing existing terminal ownership; choose a new workspace",
+            )?;
+            let anchor = match (&creation.edit.change, placement) {
+                (_, Placement::Workspace) => None,
+                (Change::Split { target, .. }, _) => Some(
+                    PlacementAnchor::for_terminal(self, target).ok_or("Split target changed")?,
+                ),
+                _ => Some(PlacementAnchor::current(self).ok_or("Tab target changed")?),
+            };
+            let request = session_request(session::fresh_request_id()?, &target, creation);
+            let review = session::review(&self.view, request).map_err(denied_reason)?;
+            if review.acknowledged().is_empty() {
+                self.submit_action(review.submit_shell());
+                Ok(())
+            } else {
+                self.confirm_distinct_session(review, target, anchor)
+            }
+        })();
+        if let Err(reason) = result {
+            self.show_notice("Session creation unavailable", &reason);
+        }
+    }
+}
+
+/// The manager placement a shortcut's ordinary creation names, or `None`
+/// when it is not a reviewed workspace, tab or split shape.
+fn manager_placement(creation: &Creation) -> Option<Placement> {
+    if creation.promotion.is_some() || !creation.params.keep {
+        return None;
+    }
+    match &creation.edit.change {
+        Change::NewTab { .. } => Some(if creation.space_adoption.is_some() {
+            Placement::Workspace
+        } else {
+            Placement::Tab
+        }),
+        Change::Split { vertical, .. } => Some(if *vertical {
+            Placement::Down
+        } else {
+            Placement::Right
+        }),
+        _ => None,
     }
 }
 
@@ -334,15 +591,17 @@ impl App {
         {
             return None;
         }
-        let core_id = match endpoint {
-            ClientEndpointId::Local => broker_id,
-            ClientEndpointId::Remote(name) => {
-                let machine = self.view.machines.as_deref()?.iter().find(|machine| {
-                    &machine.name == name && machine.state == "connected"
-                })?;
-                &machine.id
-            }
-        };
+        let core_id =
+            match endpoint {
+                ClientEndpointId::Local => broker_id,
+                ClientEndpointId::Remote(name) => {
+                    let machine =
+                        self.view.machines.as_deref()?.iter().find(|machine| {
+                            &machine.name == name && machine.state == "connected"
+                        })?;
+                    &machine.id
+                }
+            };
         (!core_id.is_empty()).then(|| CoreTarget {
             endpoint: endpoint.clone(),
             core_id: core_id.clone(),

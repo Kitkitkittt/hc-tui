@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 
 use crate::chrome::navigator::{
-    NavigatorFilter, NavigatorRow, NavigatorState, NavigatorTarget, navigator_rows,
+    NavigatorFilter, NavigatorRow, NavigatorState, NavigatorTarget, RecoveryOffer, navigator_rows,
     navigator_selected_index, selected_navigator_target,
 };
 
@@ -51,15 +51,12 @@ impl App {
         self.navigator = Some(navigator);
     }
 
+    /// `session_manager` opens the durable attempt surface: the exact Core and
+    /// route's unresolved attempts beside its bounded placed history, with
+    /// unknown coverage named rather than shown empty. The model and actions
+    /// are composed in `recovery_dialog`; nothing here reads a private record.
     pub(super) fn open_session_manager(&mut self) {
-        self.release_pane_mouse();
-        self.chrome_drag = None;
-        self.navigator_hits = Default::default();
-        self.navigator = Some(NavigatorState {
-            session_manager: true,
-            recovery: crate::operations::session::recoverable(&self.view).ok(),
-            ..Default::default()
-        });
+        self.open_attempt_manager();
     }
 
     /// `move_navigator_selection`: arrows, j/k, ctrl-d/u and the wheel
@@ -78,8 +75,9 @@ impl App {
             return;
         }
         let next = match navigator_selected_index(&rows, navigator) {
-            Some(selected) => (selected as isize + delta)
-                .clamp(0, rows.len().saturating_sub(1) as isize) as usize,
+            Some(selected) => {
+                (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize
+            }
             None if delta < 0 => rows.len() - 1,
             None => 0,
         };
@@ -162,7 +160,14 @@ impl App {
             return;
         };
         if navigator.session_manager {
-            self.select_managed_session(target);
+            // An attempt row performs only the action its stored stage proves;
+            // a placed receipt opens read-only. Other manager rows keep their
+            // existing inspect/new-session paths.
+            if matches!(target, NavigatorTarget::RecoverSession { .. }) {
+                self.select_managed_attempt(target);
+            } else {
+                self.select_managed_session(target);
+            }
             return;
         }
         let endpoint_id = match &target {
@@ -220,11 +225,30 @@ impl App {
             .is_some_and(|navigator| navigator.search_focused);
         if matches!(code, KeyCode::Enter | KeyCode::Esc)
             && (key.input.action != hc_vt::Action::Press || !modifiers.is_empty())
-            && self.navigator.as_ref().is_some_and(|nav| nav.session_manager)
+            && self
+                .navigator
+                .as_ref()
+                .is_some_and(|nav| nav.session_manager)
         {
             return;
         }
         if code == KeyCode::Esc {
+            let receipt_open = self
+                .navigator
+                .as_ref()
+                .is_some_and(|navigator| navigator.receipt.is_some());
+            if receipt_open {
+                // The card dismisses back to the list and disarms its review:
+                // Escape never sends, and a later `y` has nothing to apply.
+                if key.input.action == hc_vt::Action::Press
+                    && let Some(navigator) = self.navigator.as_mut()
+                {
+                    navigator.receipt = None;
+                    navigator.reviewed = None;
+                    self.navigator_hits.card = None;
+                }
+                return;
+            }
             if let Some(navigator) = self.navigator.as_mut() {
                 if navigator.search_focused {
                     navigator.search_focused = false;
@@ -234,9 +258,55 @@ impl App {
             }
             return;
         }
+        if self
+            .navigator
+            .as_ref()
+            .is_some_and(|navigator| navigator.receipt.is_some())
+        {
+            // A card over the list accepts only the key it was actually
+            // drawn with, and only when that key is its confirm; anything
+            // else — Enter included — is ignored, and Escape above dismisses
+            // the card sending nothing. The action rechecks the fit and the
+            // exact reviewed record before it can send.
+            if key.input.action == hc_vt::Action::Press
+                && modifiers.is_empty()
+                && let KeyCode::Char(character) = code
+                && self
+                    .navigator_hits
+                    .card
+                    .as_ref()
+                    .is_some_and(|drawn| drawn.confirm_key == Some(character))
+            {
+                self.confirm_stored_placement();
+            }
+            return;
+        }
         if code == KeyCode::Enter {
+            if self.navigator.as_ref().is_some_and(|n| n.session_manager) {
+                self.refresh_session_manager();
+            }
             self.accept_navigator_selection();
             return;
+        }
+        // The manager's explicit, press-only attempt keys. They act only on
+        // the selected row and only when that row's own stored stage offers
+        // the action; anything else is ignored rather than guessed.
+        if !search_focused
+            && modifiers.is_empty()
+            && key.input.action == hc_vt::Action::Press
+            && self.navigator.as_ref().is_some_and(|n| n.session_manager)
+            && let Some(offer) = self.selected_recovery_offer()
+        {
+            let matches_key =
+                matches!(code, KeyCode::Char(character) if Some(character) == offer.key());
+            if matches_key {
+                if let Some(target) = self.selected_recovery_target() {
+                    // The row's own action key: only this path may disclose a
+                    // placement review.
+                    self.act_managed_attempt(target);
+                }
+                return;
+            }
         }
         if !search_focused
             && modifiers == KeyModifiers::CONTROL
@@ -367,6 +437,24 @@ impl App {
             .iter()
             .find(|(rect, _)| contains(*rect, point))
             .cloned();
+        if self
+            .navigator
+            .as_ref()
+            .is_some_and(|navigator| navigator.receipt.is_some())
+        {
+            // A card is open: disclosure is non-mutating, hover and the wheel
+            // change nothing, and the card is only dismissible by an outside
+            // click (Escape is the keyboard equivalent). No click confirms.
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && !contains(self.navigator_hits.area, point)
+                && let Some(navigator) = self.navigator.as_mut()
+            {
+                navigator.receipt = None;
+                navigator.reviewed = None;
+                self.navigator_hits.card = None;
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 if let Some((_, target)) = row_hit
@@ -408,8 +496,17 @@ impl App {
                         navigator.filter = None;
                     }
                 } else if let Some((_, target)) = row_hit {
+                    // The click lands on a real row, so it may disclose or
+                    // open; acceptance itself is a post-draw action gate.
+                    let manager = self
+                        .navigator
+                        .as_ref()
+                        .is_some_and(|nav| nav.session_manager);
                     if let Some(navigator) = self.navigator.as_mut() {
                         navigator.selected = Some(target);
+                    }
+                    if manager {
+                        self.refresh_session_manager();
                     }
                     self.accept_navigator_selection();
                 } else if !contains(self.navigator_hits.area, point) {
@@ -420,5 +517,34 @@ impl App {
             MouseEventKind::ScrollDown => self.move_navigator_selection(3),
             _ => {}
         }
+    }
+
+    /// The selected row's target, recomputed from the live model.
+    pub(super) fn selected_recovery_target(&self) -> Option<NavigatorTarget> {
+        let navigator = self.navigator.as_ref()?;
+        selected_navigator_target(
+            &navigator_rows(
+                &self.projection.endpoints,
+                &self.projection.active_endpoint_id,
+                navigator,
+            ),
+            navigator,
+        )
+    }
+
+    /// The offer the selected attempt row's stored record proves, if the
+    /// selection is a recovery row this manager still lists.
+    pub(super) fn selected_recovery_offer(&self) -> Option<RecoveryOffer> {
+        let navigator = self.navigator.as_ref()?;
+        // A card covers the list: no row action is reachable while it is
+        // open, so its keys can only mean the card's own confirm or Escape.
+        if navigator.receipt.is_some() {
+            return None;
+        }
+        let NavigatorTarget::RecoverSession { request, .. } = self.selected_recovery_target()?
+        else {
+            return None;
+        };
+        navigator.recovery_offer(&request)
     }
 }

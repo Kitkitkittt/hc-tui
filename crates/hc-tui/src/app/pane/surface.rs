@@ -135,6 +135,95 @@ impl Pane {
         }
     }
 
+    /// Install and enforce the current gate before routing can park an old wire.
+    pub(crate) fn set_fence(&mut self, fence: std::sync::Arc<crate::app::workflow_fence::Fence>) {
+        self.fence = Some(fence);
+        self.apply_fence();
+    }
+
+    /// Enforce the publish's verdict on a wire that may already exist.
+    ///
+    /// `spawn` gates every *new* open, but a wire opened before the
+    /// publish (an Active/SizeLease attach in flight or already live) would
+    /// otherwise keep ownership of a terminal that just became managed.
+    /// Both are cancelled here: a proven managed address is downgraded to
+    /// a fresh observe-only attach, and an unproven one is parked `Gone`.
+    /// The ownership wire's queued and parked input dies with it — keys
+    /// typed for that wire must never reach the observe attach or a
+    /// replacement program.
+    fn apply_fence(&mut self) {
+        let Some(fence) = self.fence.clone() else {
+            return;
+        };
+        // The current spec can already name a different terminal. Revoke
+        // queued input on every managed drain by its own terminal identity.
+        self.parked.retain(|parked| {
+            if fence.verdict(&parked.terminal).managed() {
+                parked.reader.abort();
+                parked.writer.abort();
+                false
+            } else {
+                true
+            }
+        });
+        self.closing
+            .retain(|closing| !fence.verdict(&closing.terminal).managed());
+        // Owned before any mutation: the verdict below tears the state
+        // down, so nothing may borrow `self.spec()` across it.
+        let Some(spec) = self.spec().cloned() else {
+            return;
+        };
+        let verdict = fence.verdict(&spec.terminal);
+        let owning = match &self.state {
+            State::Opening { spec, .. } => Some(spec.role),
+            State::Live(live) => Some(live.spec.role),
+            _ => None,
+        };
+        match verdict {
+            super::super::workflow_fence::Verdict::Unmanaged => {}
+            super::super::workflow_fence::Verdict::ObserveOnly => {
+                if owning.is_some_and(|role| role != Role::Observe) {
+                    self.drop_ownership_wire();
+                    self.spawn(
+                        Spec {
+                            terminal: spec.terminal,
+                            role: Role::Observe,
+                        },
+                        true,
+                        0,
+                    );
+                }
+            }
+            super::super::workflow_fence::Verdict::Refuse { reason } => {
+                // Even a read-only wire goes: the facts no longer prove
+                // this is the recorded terminal, so its screen could be a
+                // replacement's.
+                self.drop_ownership_wire();
+                self.state = State::Gone {
+                    spec,
+                    reason,
+                    permanent: false,
+                };
+            }
+        }
+    }
+
+    /// Cancels the current wire and every input item queued for it.
+    pub(super) fn drop_ownership_wire(&mut self) {
+        self.discard_pending_incarnation();
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.teardown(false);
+        // The screen stays for the read-only view, but nothing may be
+        // adopted warm from a wire whose ownership was just revoked.
+        self.wire_lost();
+        self.vt = None;
+        self.vt_current = false;
+        self.render_cache = None;
+        self.initial = None;
+        self.state = State::Idle;
+    }
+
     /// The watcher published a view: reconcile the pane's target with
     /// the authoritative inventory. Lost/finished terminals are never
     /// (re)attached — the pane waits, marked, until the terminal is

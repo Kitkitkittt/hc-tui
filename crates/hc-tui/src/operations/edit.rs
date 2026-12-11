@@ -60,6 +60,14 @@ pub enum Change {
 
 impl Edit {
     pub fn apply(&self, document: &mut Document) -> Result<(), String> {
+        self.apply_with_focus(document, true)
+    }
+
+    pub(super) fn apply_with_focus(
+        &self,
+        document: &mut Document,
+        publish_focus: bool,
+    ) -> Result<(), String> {
         let (tab, space) = super::rebase::canonical(document, &self.tab, &self.space);
         let mut edit = self.clone();
         edit.tab = tab;
@@ -76,10 +84,24 @@ impl Edit {
             *tab_id = map(tab_id);
             *fallback = fallback.iter().map(|id| map(id)).collect();
         }
-        edit.apply_current(document)
+        edit.apply_current(document, publish_focus)
     }
 
-    fn apply_current(&self, document: &mut Document) -> Result<(), String> {
+    fn apply_current(&self, document: &mut Document, publish_focus: bool) -> Result<(), String> {
+        // A preference edit owns one key and nothing else: it runs before any
+        // tab or order entry exists, so choosing a profile never creates a tab
+        // the workspace did not have, and never touches focus, its revision or
+        // the active tab. Classic keeps the published tree; a named profile is
+        // derived at read time, so switching never rewrites geometry,
+        // membership or zoom.
+        if let Change::Profile(profile) = &self.change {
+            if *profile == crate::layout::LayoutProfile::Classic {
+                document.profiles.remove(&self.space);
+            } else {
+                document.profiles.insert(self.space.clone(), *profile);
+            }
+            return Ok(());
+        }
         if let Change::MoveTab {
             tab_id,
             direction,
@@ -154,9 +176,9 @@ impl Edit {
                     ids.insert(id, terminal.clone());
                     layout.focus_pane(id);
                 }
-                // The pane command's `zoomed` overlay is transient client
-                // geometry: the split and focus persist, the overlay does not.
-                let _ = zoomed;
+                if publish_focus {
+                    tab.zoomed = zoomed.then(|| terminal.clone());
+                }
                 focus = Some(terminal.clone());
             }
             Change::Swap { first, second } => {
@@ -190,10 +212,11 @@ impl Edit {
             }
             Change::Zoom(terminal) => {
                 find(terminal).ok_or("Pane no longer exists")?;
-                // Zoom is transient client geometry: the stored document
-                // only records which pane the operator looked at, never an
-                // overlay that a relaunch would reapply.
-                tab.zoomed = None;
+                tab.zoomed = if tab.zoomed.as_ref() == Some(terminal) {
+                    None
+                } else {
+                    Some(terminal.clone())
+                };
                 focus = Some(terminal.clone());
             }
             Change::Name(name) => tab.name = Some(name.clone()),
@@ -204,30 +227,23 @@ impl Edit {
                 tab.name = Some(name.clone());
                 focus = Some(terminal.clone());
             }
-            Change::Profile(profile) => {
-                // Classic keeps the published tree; a named profile is
-                // derived at read time. Only the per-workspace preference
-                // changes, so switching profiles never rewrites geometry,
-                // membership or zoom.
-                if *profile == crate::layout::LayoutProfile::Classic {
-                    document.profiles.remove(&self.space);
-                } else {
-                    document.profiles.insert(self.space.clone(), *profile);
-                }
-                return Ok(());
-            }
-            Change::MoveTab { .. } => unreachable!(),
+            // Handled above, before any tab state exists.
+            Change::Profile(_) | Change::MoveTab { .. } => unreachable!(),
         }
         tab.root = Tree::from_layout(&layout, &ids);
         if tab.root.as_ref().is_none_or(|r| !r.valid()) {
             return Err("Invalid resulting layout".into());
         }
-        if let Some(focus) = focus {
+        if publish_focus && let Some(focus) = focus {
             if tab.focused.as_ref() != Some(&focus) {
                 tab.previous = tab.focused.clone();
             }
             tab.focused = Some(focus.clone());
-            document.focus = Some(focus);
+            // The address and the revision land in this same CAS write, so a
+            // follower sees exactly one advance per deliberate focus — even
+            // when it re-focuses the pane already stored — and a write that
+            // only moves geometry or a profile advances neither field.
+            document.publish_focus(focus);
             document.active.insert(self.space.clone(), self.tab.clone());
         }
         Ok(())
@@ -309,7 +325,9 @@ pub fn hide(document: &mut Document, terminal: &str, created_ms: u64) {
         }
     }
     if document.focus.as_deref() == Some(terminal) {
-        document.focus = replacement;
+        // The same CAS write moves the revision, so another client stops
+        // following a pane that no longer exists instead of waiting for one.
+        document.publish_focus_after_close(replacement);
     }
 }
 

@@ -22,7 +22,8 @@ impl App {
             return;
         }
         if contains(hits.sidebar_toggle, point) {
-            self.shell_state.sidebar_collapsed = !self.shell_state.sidebar_collapsed;
+            self.shell_state.sidebar_collapsed =
+                !crate::app::pane_geometry::effective_sidebar_collapsed(self);
             self.sidebar_collapsed_manual = true;
             self.persist_chrome_preferences();
             return;

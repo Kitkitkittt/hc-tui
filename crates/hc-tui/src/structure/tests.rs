@@ -181,3 +181,49 @@ fn floating_terminals_keep_their_foreign_tab_membership() {
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].tabs[0].root.terminals(), ["t1", "t2"]);
 }
+
+#[test]
+fn a_legacy_document_keeps_its_exact_shape_until_focus_is_published() {
+    // Written by a client that predates `focus_revision`: no revision field.
+    let legacy = json!({"schema":1,"focus":"t1"});
+    let mut document = Document::decode(legacy.clone()).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 0, "an absent revision is zero");
+    // No invented signal: the untouched document re-encodes with the
+    // revision skipped, so a client that predates it sees the same fields.
+    let encoded = serde_json::to_value(&document).unwrap();
+    assert!(encoded.get("focus_revision").is_none(), "zero is skipped");
+    assert_eq!(
+        encoded,
+        json!({
+            "schema": 1, "focus": "t1",
+            "tabs": {}, "order": {}, "active": {}, "closed": {}, "adoptions": {},
+        })
+    );
+
+    // Publishing the same pane is an explicit focus: the revision moves even
+    // though the address does not, and only then is the field written.
+    document.publish_focus("t1");
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 1);
+    assert_eq!(
+        serde_json::to_value(&document).unwrap()["focus_revision"],
+        json!(1)
+    );
+
+    // A close publishes the fallback in the same write and moves it again.
+    document.publish_focus_after_close(Some("t2".into()));
+    assert_eq!(document.focus.as_deref(), Some("t2"));
+    assert_eq!(document.focus_revision, 2);
+}
+
+#[test]
+fn an_advancing_revision_never_reads_back_as_the_legacy_zero() {
+    let mut document = Document {
+        focus_revision: u64::MAX,
+        ..Default::default()
+    };
+    document.publish_focus("t1");
+    assert_eq!(document.focus_revision, 1, "wrap skips the legacy marker");
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+}

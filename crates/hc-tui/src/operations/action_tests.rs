@@ -97,34 +97,142 @@ async fn rename_space_records_an_adoption_for_a_cwd_workspace() {
     server.await.unwrap();
 }
 
+/// A new workspace's reviewed launch (`Action::CreateSession`) runs one kept,
+/// labelled shell for the reviewed identity and records the adoption, order
+/// and tab — and publishes no shared focus, active tab or focus revision.
+/// The legacy ordinary `Action::Create` this replaced is refused closed.
 #[tokio::test]
-async fn workspace_creation_runs_a_kept_labelled_terminal_and_records_its_adoption() {
+async fn workspace_creation_launches_a_reviewed_session_and_records_its_adoption() {
     let (mut store, mut core) = store();
     let space_key = "0:/space:6:fresh1";
     let tab_key = "0:/space:6:fresh1/tab:6:fresht";
+    let request_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let creation = Creation {
+        params: RunParams {
+            cwd: Some("/home/user/work".into()),
+            no_parent: true,
+            no_notify: true,
+            keep: true,
+            labels: BTreeMap::from([
+                ("herdr.space".into(), "fresh1".into()),
+                ("herdr.tab".into(), "fresht".into()),
+            ]),
+            ..Default::default()
+        },
+        edit: Edit {
+            tab: tab_key.into(),
+            space: space_key.into(),
+            fallback: crate::structure::Tree::pane("pending-created-terminal"),
+            incarnations: BTreeMap::new(),
+            change: Change::NewTab {
+                terminal: String::new(),
+                name: "work".into(),
+            },
+        },
+        promotion: None,
+        space_adoption: Some(crate::structure::Adoption {
+            space: "fresh1".into(),
+            tabs: BTreeMap::from([(tab_key.into(), "fresht".into())]),
+            name: "work".into(),
+            ..Default::default()
+        }),
+        command_pane: None,
+        order: Vec::new(),
+    };
+    // Review fixes the placement before submit: the form's creation, as the
+    // session path carries it.
+    let placement = session::Placement {
+        tab: tab_key.into(),
+        space: space_key.into(),
+        split: None,
+        new_tab: Some(session::NewTab {
+            name: "work".into(),
+            adoption: creation.space_adoption.clone(),
+            order: creation.order.clone(),
+        }),
+        receipt: None,
+    };
+    let session_request = session::SessionRequest {
+        request: request_id.into(),
+        target: session::SessionTarget::local("core-fake-1"),
+        application: session::Application::Shell,
+        cwd: "/home/user/work".into(),
+        creation,
+    };
     let server = tokio::spawn(async move {
-        hello(&mut core, &["doc.get", "doc.set", "terminal.run"]).await;
+        hello(
+            &mut core,
+            &[
+                "doc.get",
+                "doc.set",
+                "terminal.run",
+                "terminal.get",
+                "terminal.list",
+            ],
+        )
+        .await;
+        let mut value = json!({"schema":1});
+        let mut version = 1u64;
+        // The live-label scan proves the request absent before any write.
+        let list = next(&mut core, "terminal.list").await;
+        assert_eq!(
+            list["params"]["labels"][session::WORKFLOW_LABEL],
+            request_id
+        );
+        core.reply(
+            &list["id"],
+            json!({"terminals":[],"hidden_finished":0,"machines":[]}),
+        )
+        .await;
+        // Reservation and claim: two checked writes, nothing launched yet.
         for _ in 0..2 {
             let read = next(&mut core, "doc.get").await;
-            core.reply(&read["id"], json!({"value":null,"version":0}))
+            core.reply(&read["id"], json!({"value":value,"version":version}))
                 .await;
+            let write = next(&mut core, "doc.set").await;
+            assert_eq!(write["params"]["version"], version);
+            value = write["params"]["value"].clone();
+            version += 1;
+            core.reply(&write["id"], json!({"version":version})).await;
         }
         let run = next(&mut core, "terminal.run").await;
         assert_eq!(run["params"]["keep"], true);
         assert_eq!(run["params"]["no_parent"], true);
         assert_eq!(run["params"]["no_notify"], true);
+        assert_eq!(run["params"]["cwd"], "/home/user/work");
+        assert!(run["params"]["on"].is_null());
+        assert_eq!(run["params"]["labels"][session::WORKFLOW_LABEL], request_id);
         assert_eq!(run["params"]["labels"]["herdr.space"], "fresh1");
         assert_eq!(run["params"]["labels"]["herdr.tab"], "fresht");
         assert_eq!(run["params"]["labels"]["herdr.seen"], "0");
-        assert_eq!(run["params"]["cwd"], "/home/user/work");
         let mut terminal = testcore::minimal_terminal();
         terminal["address"] = json!("t9");
-        core.reply(&run["id"], terminal).await;
+        terminal["created_ms"] = json!(900);
+        terminal["pid"] = json!(100);
+        terminal["labels"] = run["params"]["labels"].clone();
+        core.reply(&run["id"], terminal.clone()).await;
+        // The exact record reads back before the launch is accepted.
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], "t9");
+        core.reply(&get["id"], terminal.clone()).await;
         let read = next(&mut core, "doc.get").await;
-        core.reply(&read["id"], json!({"value":null,"version":0}))
+        core.reply(&read["id"], json!({"value":value,"version":version}))
             .await;
         let write = next(&mut core, "doc.set").await;
-        let document = Document::decode(write["params"]["value"].clone()).unwrap();
+        value = write["params"]["value"].clone();
+        version += 1;
+        core.reply(&write["id"], json!({"version":version})).await;
+        // The placement CAS stages over a fresh read and proves the live
+        // incarnation before its one checked write.
+        let read = next(&mut core, "doc.get").await;
+        core.reply(&read["id"], json!({"value":value,"version":version}))
+            .await;
+        let get = next(&mut core, "terminal.get").await;
+        assert_eq!(get["params"]["terminal"], "t9");
+        core.reply(&get["id"], terminal).await;
+        let place = next(&mut core, "doc.set").await;
+        assert_eq!(place["params"]["version"], version);
+        let document = Document::decode(place["params"]["value"].clone()).unwrap();
         let adoption = &document.adoptions[space_key];
         assert_eq!(adoption.space, "fresh1");
         assert_eq!(adoption.name, "work");
@@ -133,52 +241,37 @@ async fn workspace_creation_runs_a_kept_labelled_terminal_and_records_its_adopti
             document.tabs[tab_key].root.as_ref().unwrap().terminals(),
             ["t9"]
         );
+        assert_eq!(document.tabs[tab_key].name.as_deref(), Some("work"));
         assert_eq!(document.order[space_key], ["space:6:fresh1/tab:6:fresht"]);
-        assert_eq!(document.focus.as_deref(), Some("t9"));
-        core.reply(&write["id"], json!({"version":1})).await;
+        // Placement never publishes a shared focus, active tab or revision.
+        assert_eq!(document.focus, None);
+        assert_eq!(document.focus_revision, 0);
+        assert!(document.active.is_empty());
+        core.reply(&place["id"], json!({"version": version + 1}))
+            .await;
     });
     store
-        .submit(request(Action::Create(Box::new(Creation {
-            params: RunParams {
-                cwd: Some("/home/user/work".into()),
-                no_parent: true,
-                no_notify: true,
-                keep: true,
-                labels: BTreeMap::from([
-                    ("herdr.space".into(), "fresh1".into()),
-                    ("herdr.tab".into(), "fresht".into()),
-                    ("herdr.seen".into(), "0".into()),
-                ]),
-                ..Default::default()
+        .submit(Request {
+            core: "core-fake-1".into(),
+            action: Action::CreateSession {
+                request: Box::new(session_request),
+                placement: Some(Box::new(placement)),
+                acknowledged: Vec::new(),
             },
-            edit: Edit {
-                tab: tab_key.into(),
-                space: space_key.into(),
-                fallback: crate::structure::Tree::pane("pending-created-terminal"),
-                incarnations: BTreeMap::new(),
-                change: Change::NewTab {
-                    terminal: String::new(),
-                    name: String::new(),
-                },
-            },
-            promotion: None,
-            space_adoption: Some(crate::structure::Adoption {
-                space: "fresh1".into(),
-                tabs: BTreeMap::from([(tab_key.into(), "fresht".into())]),
-                name: "work".into(),
-                ..Default::default()
-            }),
-            report_created: false,
-            order: vec![],
-        }))))
+        })
         .unwrap();
-    let written = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+    let result = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
         .await
         .unwrap()
         .unwrap()
-        .unwrap()
-        .unwrap_written();
-    assert_eq!(written.version, 1);
+        .unwrap();
+    let Outcome::Session(result) = result else {
+        panic!("expected a session outcome");
+    };
+    let session::SessionStatus::Ready(facts) = &result.status else {
+        panic!("expected Ready, got a non-Ready session status");
+    };
+    assert_eq!((facts.address.as_str(), facts.created_ms), ("t9", 900));
     server.await.unwrap();
 }
 

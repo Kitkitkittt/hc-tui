@@ -118,7 +118,7 @@ async fn ambiguous_write_dies_without_reconnect_or_replay() {
         .unwrap()
         .err()
         .unwrap();
-    assert!(error.contains("not replayed"));
+    assert!(error.contains("the write may have landed"), "{error}");
     server.await.unwrap();
 }
 
@@ -505,7 +505,9 @@ fn primitive_edits_preserve_concurrent_splits_and_opaque_metadata() {
     edit(Change::Focus("t1".into()))
         .apply(&mut document)
         .unwrap();
-    assert_eq!(document.tabs[&key].zoomed.as_deref(), Some("t1"));
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.tabs[&key].focused.as_deref(), Some("t1"));
+    assert_eq!(document.tabs[&key].zoomed.as_deref(), Some("t2"));
     edit::hide(&mut document, "t1", 1);
     assert!(
         !document.tabs[&key]
@@ -516,4 +518,118 @@ fn primitive_edits_preserve_concurrent_splits_and_opaque_metadata() {
             .contains(&"t1".into())
     );
     assert_eq!(document.extra["future"], json!([1, 2, 3]));
+}
+
+#[test]
+fn saving_a_profile_on_an_inventory_only_tab_touches_only_the_preference() {
+    // The workspace exists in the inventory but its tab has no stored layout
+    // yet: the profile is the only thing the operator asked to change.
+    let mut document = Document::default();
+    document.focus = Some("t1".into());
+    document
+        .active
+        .insert("0:/space:4:work".into(), "tab".into());
+    let before = document.clone();
+    edit(Change::Profile(crate::layout::LayoutProfile::Grid))
+        .apply(&mut document)
+        .unwrap();
+    assert_eq!(
+        document.profiles.get("0:/space:4:work"),
+        Some(&crate::layout::LayoutProfile::Grid)
+    );
+    assert!(document.tabs.is_empty(), "no tab is invented");
+    assert!(document.order.is_empty(), "no order is invented");
+    assert_eq!(document.focus, before.focus, "focus is untouched");
+    assert_eq!(
+        document.active, before.active,
+        "the active tab is untouched"
+    );
+
+    // Classic removes the preference and still touches nothing else.
+    edit(Change::Profile(crate::layout::LayoutProfile::Classic))
+        .apply(&mut document)
+        .unwrap();
+    assert!(document.profiles.is_empty());
+    assert_eq!(document.focus, before.focus);
+    assert_eq!(document.active, before.active);
+    assert!(document.tabs.is_empty());
+}
+
+#[test]
+fn explicit_focus_advances_the_revision_in_the_same_write_even_for_the_same_pane() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t1".into()));
+    focus.fallback = split.clone();
+    focus.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 1);
+
+    // Focusing the pane already stored is still an explicit publication: a
+    // second client that switched to t2 must be pulled back to t1, so the
+    // revision moves even though the address does not.
+    focus.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 2);
+
+    // A tree-only write (a swap) touches neither field.
+    let mut swap = edit(Change::Swap {
+        first: "t1".into(),
+        second: "t2".into(),
+    });
+    swap.fallback = split;
+    swap.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(
+        document.focus_revision, 2,
+        "unrelated layout writes never advance focus"
+    );
+}
+
+#[test]
+fn a_profile_write_leaves_focus_and_its_revision_untouched() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t2".into()));
+    focus.fallback = split;
+    focus.apply(&mut document).unwrap();
+    let seen = (document.focus.clone(), document.focus_revision);
+    edit(Change::Profile(crate::layout::LayoutProfile::Grid))
+        .apply(&mut document)
+        .unwrap();
+    assert_eq!(document.profiles.len(), 1, "the preference landed");
+    assert_eq!(
+        (document.focus.clone(), document.focus_revision),
+        seen,
+        "a preference-only write neither advances nor replays focus"
+    );
+}
+
+#[test]
+fn close_publishes_the_fallback_focus_and_moves_the_revision() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t2".into()));
+    focus.fallback = split;
+    focus.apply(&mut document).unwrap();
+    assert_eq!(
+        (document.focus.as_deref(), document.focus_revision),
+        (Some("t2"), 1)
+    );
+
+    // Closing the focused pane keeps focus in the surviving one, in the same
+    // CAS write, and moves the revision so another client stops following the
+    // pane that left.
+    edit::hide(&mut document, "t2", 1);
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 2);
+
+    // Closing a pane that is not the published focus leaves the pair alone.
+    let seen = (document.focus.clone(), document.focus_revision);
+    edit::hide(&mut document, "t9", 1);
+    assert_eq!(
+        (document.focus.clone(), document.focus_revision),
+        seen,
+        "an unrelated close never moves the published focus"
+    );
 }

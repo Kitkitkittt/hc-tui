@@ -41,6 +41,8 @@ mod pane_exit_focus;
 mod peek_keep;
 mod preferences;
 mod profile;
+mod ready_view_gate;
+mod recovery_dialog;
 mod reload;
 mod remote_children;
 mod reveal_focus;
@@ -62,6 +64,7 @@ mod worker_popup_life;
 mod worker_popup_nav;
 mod worker_popup_open;
 mod worker_status;
+mod workflow_fence;
 
 use super::*;
 use ratatui::backend::TestBackend;

@@ -11,12 +11,9 @@
 //!     cargo test -p hc-tui --test real_core_smoke -- --ignored --test-threads=1
 //! ```
 //!
-//! Covers: idle start, two terminals in the sidebar, attach + echo,
-//! pane switching, tab and split creation, an OSC 7501 status word in
-//! the sidebar, and a clean detach with restored terminal modes. A second
-//! test covers the opt-in session manager's explicit shell creation; it
-//! uses its own scratch core and XDG config, so the default smoke never
-//! reads a session binding.
+//! Covers idle start, attach and input, pane switching, OSC 7501 status, and
+//! detach. Separate scratch tests cover stock tab and split auto-attach,
+//! managed shell creation, and saved layout profiles.
 
 #![cfg(unix)]
 
@@ -36,8 +33,13 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The session manager and the layout profiles each share this fixture's
+/// scratch core, PTY host and helpers; each writes its own opt-in key file
+/// and never touches the default key stream.
 #[path = "real_core_smoke/session_manager.rs"]
 mod session_manager;
+#[path = "real_core_smoke/workspace_profiles.rs"]
+mod workspace_profiles;
 
 /// Geometry big enough for sidebar plus a usable pane.
 const COLS: u16 = 120;
@@ -201,6 +203,15 @@ impl Tui {
     }
 }
 
+impl Drop for Tui {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// The whole emulated screen as text rows.
 fn screen(vt: &Vt) -> String {
     let (cols, rows) = vt.size().expect("vt size");
@@ -258,14 +269,83 @@ fn reporter(state: &str) -> Vec<String> {
     ]
 }
 
-/// Live terminal count the core reports.
-async fn terminal_count(client: &Client) -> usize {
+async fn live_addresses(client: &Client) -> std::collections::BTreeSet<String> {
     client
         .terminal_list(ListParams::default())
         .await
         .expect("terminal.list")
         .terminals
-        .len()
+        .into_iter()
+        .map(|terminal| terminal.address)
+        .collect()
+}
+
+async fn stock_create_accepts_input(keys: &[u8], action: &str) {
+    let scratch = ScratchCore::spawn().await;
+    let client = connect(&scratch).await;
+    let mut tui = spawn_tui(&scratch);
+    let mut vt = Vt::new(COLS, ROWS, 4096);
+    run(&scratch, &client, "stock-anchor", reporter("idle")).await;
+    type_until_read(
+        &tui,
+        &mut vt,
+        &client,
+        &["stock-anchor"],
+        b"printf '%s%s\\n' stock _anchor\r",
+        "stock_anchor",
+    )
+    .await;
+    let before = live_addresses(&client).await;
+    let deadline = Instant::now() + DEADLINE;
+    tui.type_keys(keys);
+    let address = loop {
+        tui.pump(&mut vt);
+        let after = live_addresses(&client).await;
+        if after != before {
+            assert!(
+                before.is_subset(&after),
+                "{action} replaced an existing pane"
+            );
+            let mut created = after.difference(&before);
+            let address = created.next().expect("one new shell").clone();
+            assert!(
+                created.next().is_none(),
+                "{action} created more than one shell"
+            );
+            break address;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{action} never created a shell:\n{}",
+            screen(&vt)
+        );
+        tokio::time::sleep(POLL).await;
+    };
+    type_until_read(
+        &tui,
+        &mut vt,
+        &client,
+        &[&address],
+        b"printf '%s%s\\n' stock _created\r",
+        "stock_created",
+    )
+    .await;
+    detach(&mut tui).await;
+    drop(tui);
+    drop(client);
+    scratch.finish().expect("scratch teardown");
+}
+
+#[tokio::test]
+#[ignore = "needs HC_TUI_TEST_CORE: a real pinned herdr-core binary"]
+async fn default_new_tab_auto_attaches_for_input() {
+    stock_create_accepts_input(b"\x02c\r", "new tab").await;
+}
+
+#[tokio::test]
+#[ignore = "needs HC_TUI_TEST_CORE: a real pinned herdr-core binary"]
+async fn default_split_auto_attaches_for_input() {
+    stock_create_accepts_input(b"\x02v", "split").await;
 }
 
 /// `terminal.read` for one terminal — just the text.
@@ -431,33 +511,7 @@ async fn real_core_smoke() {
     .await;
     assert_eq!(landed, second, "cycle did not move focus to the other pane");
 
-    // 5. New tab (name prompt takes Enter) and a split each create a
-    // fresh terminal on the core.
-    tui.type_keys(b"\x02c\r"); // prefix+c, confirm the name
-    let deadline = Instant::now() + DEADLINE;
-    while terminal_count(&client).await < 3 {
-        assert!(
-            Instant::now() < deadline,
-            "new tab never created a terminal; screen was:\n{}",
-            screen(&vt)
-        );
-        tui.pump(&mut vt);
-        tokio::time::sleep(POLL).await;
-    }
-    settle(&tui, &mut vt, Duration::from_millis(400)).await;
-    tui.type_keys(b"\x02v"); // prefix+v
-    let deadline = Instant::now() + DEADLINE;
-    while terminal_count(&client).await < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "split never created a terminal; screen was:\n{}",
-            screen(&vt)
-        );
-        tui.pump(&mut vt);
-        tokio::time::sleep(POLL).await;
-    }
-
-    // 6. OSC 7501: the report's `app` field surfaces as the sidebar
+    // 5. OSC 7501: the report's `app` field surfaces as the sidebar
     // label — `display_agent` replaces `name` on either core.
     run(
         &scratch,
@@ -474,7 +528,7 @@ async fn real_core_smoke() {
     )
     .await;
 
-    // 7. Detach: clean exit, restored modes.
+    // 6. Detach: clean exit, restored modes.
     detach(&mut tui).await;
 
     drop(client);

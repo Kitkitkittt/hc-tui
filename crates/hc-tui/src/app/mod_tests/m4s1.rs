@@ -1,3 +1,7 @@
+use super::empty_core_workspace::{
+    adoption_of, insert_document, live_store, only_run, placed_address, request_of,
+    serve_launch_with, stages,
+};
 use super::*;
 use crate::app::input::{MouseButton, MouseEventKind};
 use crate::chrome::menu::{ContextMenuAction, ContextMenuTarget};
@@ -212,53 +216,65 @@ async fn machine_dialogs_submit_add_rename_and_remove() {
 }
 
 #[tokio::test]
-async fn new_workspace_runs_a_kept_terminal_and_records_the_adoption() {
+async fn new_workspace_reserves_claims_runs_once_and_places_in_the_frozen_order() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
     pending(&mut app);
     app.focused = Some("t1".into());
+    insert_document(&mut app, crate::structure::Document::default());
     app.refresh_projection();
-    let mut rx = operations(&mut app);
-    let server = tokio::spawn(async move {
-        let mut core = rx.recv().await.unwrap();
-        core.read_hello().await;
-        core.answer_hello(true, &["doc.get", "doc.set", "terminal.run"], &[])
-            .await;
-        for _ in 0..2 {
-            let read = core.read_request().await;
-            assert_eq!(read["method"], "doc.get");
-            core.reply(&read["id"], json!({"value":null,"version":0}))
-                .await;
-        }
-        let run = core.read_request().await;
-        assert_eq!(run["method"], "terminal.run");
-        assert_eq!(run["params"]["keep"], true);
-        assert_eq!(run["params"]["no_parent"], true);
-        assert_eq!(run["params"]["no_notify"], true);
-        assert_eq!(run["params"]["labels"]["herdr.seen"], "0");
-        assert!(
-            !run["params"]["labels"]["herdr.space"]
-                .as_str()
-                .unwrap()
-                .is_empty()
-        );
-        let mut terminal = testcore::minimal_terminal();
-        terminal["address"] = json!("t9");
-        core.reply(&run["id"], terminal).await;
-        let read = core.read_request().await;
-        core.reply(&read["id"], json!({"value":null,"version":0}))
-            .await;
-        let write = core.read_request().await;
-        assert_eq!(write["method"], "doc.set");
-        let adoptions = write["params"]["value"]["adoptions"].as_object().unwrap();
-        assert_eq!(adoptions.len(), 1);
-        core.reply(&write["id"], json!({"version":1})).await;
-    });
+    let rx = operations(&mut app);
+    let server = tokio::spawn(serve_launch_with(
+        rx,
+        vec![live_store("t1", "/home/user/proj", "work", "tab")],
+    ));
+
     app.on_action(A::NewWorkspace, 80);
     assert_eq!(app.pending_actions, 1);
     settle(&mut app).await;
     assert_eq!(app.pending_actions, 0);
-    assert!(app.notice.is_none());
-    server.await.unwrap();
+    // `Session ready` is the success notice; a refusal would carry a title.
+    let notice = app.notice.as_ref().expect("the launch reports its receipt");
+    assert_eq!(notice.title, "Session ready");
+
+    let (calls, spawned, document) = server.await.unwrap();
+    let run = only_run(&calls);
+    assert_eq!(run["keep"], true);
+    assert_eq!(run["no_parent"], true);
+    assert_eq!(run["no_notify"], true);
+    assert_eq!(run["labels"]["herdr.seen"], "0");
+    assert!(
+        !run["labels"]["herdr.space"].as_str().unwrap().is_empty(),
+        "a workspace launch names its own raw space label"
+    );
+    assert_eq!(run["cwd"], "/home/user/proj", "it opens where t1 works");
+    // Frozen order: scan, reserve, claim, run, exact read, Created mark,
+    // placement read, the placement's own read of the spawned record, and
+    // one final Placed write. One request, one run, two reads of the shell.
+    assert_eq!(
+        stages(&calls, &request_of(run)),
+        ["reserved", "claimed", "created", "placed"]
+    );
+    assert_eq!(
+        calls.iter().filter(|(m, _)| m == "terminal.list").count(),
+        1
+    );
+    assert_eq!(calls.iter().filter(|(m, _)| m == "terminal.run").count(), 1);
+    assert_eq!(calls.iter().filter(|(m, _)| m == "terminal.get").count(), 2);
+    let address = spawned["address"].as_str().unwrap().to_owned();
+    let reads: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "terminal.get")
+        .map(|(_, params)| params["terminal"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reads, vec![address.clone(), address.clone()]);
+    assert_eq!(document.adoptions.len(), 1);
+    let adoption = adoption_of(&document, run);
+    assert!(
+        adoption.name.is_empty(),
+        "the reviewed slot stores the empty, non-custom label"
+    );
+    assert!(!adoption.custom_label);
+    assert_eq!(placed_address(&document, &address), address);
 }
 
 #[tokio::test]
@@ -267,35 +283,29 @@ async fn the_mobile_new_workspace_target_suspends_the_switcher_and_dispatches() 
     pending(&mut app);
     app.focused = Some("t1".into());
     app.mode = Mode::Navigate;
+    insert_document(&mut app, crate::structure::Document::default());
     app.refresh_projection();
-    let mut rx = operations(&mut app);
-    let server = tokio::spawn(async move {
-        let mut core = rx.recv().await.unwrap();
-        core.read_hello().await;
-        core.answer_hello(true, &["doc.get", "doc.set", "terminal.run"], &[])
-            .await;
-        let mut runs = 0;
-        while runs == 0 {
-            let req = core.read_request().await;
-            if req["method"] == "terminal.run" {
-                runs += 1;
-                assert_eq!(req["params"]["keep"], true);
-            }
-            let result = match req["method"].as_str().unwrap() {
-                "terminal.run" => testcore::minimal_terminal(),
-                "doc.set" => json!({"version":1}),
-                _ => json!({"value":null,"version":0}),
-            };
-            core.reply(&req["id"], result).await;
-        }
-    });
+    let rx = operations(&mut app);
+    let server = tokio::spawn(serve_launch_with(
+        rx,
+        vec![live_store("t1", "/home/user/proj", "work", "tab")],
+    ));
+
     app.on_mobile_target(&ClientMobileTarget::NewWorkspace);
     assert!(app.mobile_switcher_suspended);
     settle(&mut app).await;
     assert_eq!(app.pending_actions, 0);
     app.resume_mobile_switcher_if_ready();
     assert!(!app.mobile_switcher_suspended);
-    server.await.unwrap();
+    let (calls, spawned, document) = server.await.unwrap();
+    let run = only_run(&calls);
+    assert_eq!(run["cwd"], "/home/user/proj");
+    assert_eq!(
+        stages(&calls, &request_of(run)),
+        ["reserved", "claimed", "created", "placed"]
+    );
+    let address = spawned["address"].as_str().unwrap().to_owned();
+    assert_eq!(placed_address(&document, &address), address);
 }
 
 #[tokio::test]
@@ -357,4 +367,101 @@ async fn the_passthrough_toggle_round_trips_through_the_menu() {
         .position(|i| i.action == ContextMenuAction::ToggleRightClickPassthrough)
         .unwrap();
     assert_eq!(items[toggle].label, "Use Herdr right-click menu");
+}
+
+/// An unproven shortcut — a stale inventory here — reports the refusal
+/// without running anything or activating shared focus.
+#[tokio::test]
+async fn an_unproven_shortcut_refuses_without_a_launch_or_a_focus_change() {
+    let mut app = app_with_spaces(&[("t1", "work")]);
+    pending(&mut app);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    app.view
+        .inventory_mut()
+        .heartbeat(&hc_proto::events::HeartbeatParams { seq: 9 });
+    assert!(app.view.inventory.is_stale());
+    let mut accepted = operations(&mut app);
+
+    app.on_action(A::NewWorkspace, 80);
+    let notice = app.notice.as_ref().expect("a stale inventory is refused");
+    assert_eq!(notice.title, "Session creation unavailable");
+    assert_eq!(app.pending_actions, 0);
+    assert_eq!(
+        app.focused.as_deref(),
+        Some("t1"),
+        "the shortcut moved focus"
+    );
+    assert!(
+        accepted.try_recv().is_err(),
+        "the shortcut reached the Core"
+    );
+}
+
+/// A shortcut whose derived creation names a remote machine (`on`) refuses
+/// with the Core's reason; the operation boundary proves nothing was sent.
+#[tokio::test]
+async fn a_remote_shortcut_refuses_instead_of_running_on_that_machine() {
+    let mut app = app_with_spaces(&[("host-a/t3", "work")]);
+    pending(&mut app);
+    app.view.machines = Some(vec![crate::sidebar::fixture::machine(
+        "host-a",
+        "connected",
+    )]);
+    app.focused = Some("host-a/t3".into());
+    app.refresh_projection();
+    let (creation, _) = app.workspace_creation().unwrap();
+    assert_eq!(creation.params.on.as_deref(), Some("host-a"));
+    let mut accepted = operations(&mut app);
+
+    app.on_action(A::NewWorkspace, 80);
+    let notice = app.notice.as_ref().expect("a remote shortcut is refused");
+    assert_eq!(notice.title, "Session creation unavailable");
+    assert!(
+        notice.body.contains("remote start unsupported"),
+        "{}",
+        notice.body
+    );
+    assert_eq!(app.pending_actions, 0);
+    assert!(
+        accepted.try_recv().is_err(),
+        "a remote shortcut reached the Core"
+    );
+}
+
+/// An unlabelled folder space needs a promotion pass first; the ordinary
+/// reviewed shell path refuses it rather than run a terminal whose
+/// placement it cannot prove.
+#[tokio::test]
+async fn a_promotion_shortcut_refuses_before_running() {
+    let mut term = crate::sidebar::fixture::term("t1");
+    term.cwd = "/home/user/proj".into();
+    let mut app = app_with_terms(vec![term]);
+    pending(&mut app);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    let split = app
+        .creation(Some(true), false)
+        .expect("a split is possible");
+    assert!(
+        split.promotion.is_some(),
+        "the folder space is promoted by a split"
+    );
+    let mut accepted = operations(&mut app);
+
+    app.on_action(A::SplitVertical, 80);
+    let notice = app.notice.as_ref().expect("a promotion split is refused");
+    assert_eq!(notice.title, "Session creation unavailable");
+    assert!(
+        notice
+            .body
+            .contains("requires changing existing terminal ownership"),
+        "{}",
+        notice.body
+    );
+    assert_eq!(app.pending_actions, 0);
+    assert!(
+        accepted.try_recv().is_err(),
+        "a promotion shortcut reached the Core"
+    );
 }

@@ -59,8 +59,17 @@ pub struct ReadOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub schema: u32,
+    /// The terminal last published as focused, or `None` before anyone
+    /// focused one. Kept for clients that predate `focus_revision`: a change
+    /// of this value is still followed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    /// Counts explicit focus publications, so a follower can tell "the same
+    /// pane was focused again" from "an unrelated write left focus alone".
+    /// Zero is a legacy document: absent here means no persistent same-target
+    /// signal exists, and none is invented for it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub focus_revision: u64,
     #[serde(default)]
     pub tabs: BTreeMap<String, TabLayout>,
     #[serde(default)]
@@ -93,6 +102,7 @@ impl Default for Document {
             adoptions: BTreeMap::new(),
             profiles: BTreeMap::new(),
             extra: BTreeMap::new(),
+            focus_revision: 0,
         }
     }
 }
@@ -129,6 +139,36 @@ impl Document {
         }
         Ok(document)
     }
+
+    /// Publish an explicit focus of `terminal`: the address and a revision
+    /// that moves even when it names the address already stored. A second
+    /// deliberate focus of the same pane therefore looks different to every
+    /// follower, while a write that never touches focus leaves both alone.
+    pub fn publish_focus(&mut self, terminal: impl Into<String>) {
+        self.focus = Some(terminal.into());
+        self.focus_revision = next_revision(self.focus_revision);
+    }
+
+    /// The close/fallback half of the same rule: the surviving pane (or
+    /// nothing, when the tab is empty) becomes the published focus and the
+    /// revision moves, so another client stops following the closed pane.
+    pub fn publish_focus_after_close(&mut self, replacement: Option<String>) {
+        self.focus = replacement;
+        self.focus_revision = next_revision(self.focus_revision);
+    }
+}
+
+/// A revision never reads back as the legacy zero after advancing. Zero is
+/// what a document written before `focus_revision` decodes to, so wrapping
+/// past `u64::MAX` skips it rather than pretending the field was never there.
+fn next_revision(current: u64) -> u64 {
+    current.wrapping_add(1).max(1)
+}
+
+/// `skip_serializing_if` for the revision: a document that never focused
+/// anything keeps the exact shape older clients wrote.
+fn is_zero(revision: &u64) -> bool {
+    *revision == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

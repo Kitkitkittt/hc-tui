@@ -1,66 +1,92 @@
-//! Session manager on the real core: one explicitly reviewed shell, created
-//! once, cancelled before its first submit, and detached without ending it.
+//! Session manager on a real core: manager → form → review → cancel leaves
+//! nothing behind, then one explicitly confirmed submit — exactly once — and a
+//! detach that leaves the created shell running.
 //!
 //! Opted in through the scratch XDG config (`herdr/config.toml`), never a
-//! default: `session_manager` has no built-in binding. The default `hc-tui`
-//! smoke never reads this file. Identity is Core's own — the reviewed
-//! request's workflow label, resolved through `terminal.list` to one exact
-//! address and `created_ms`.
+//! default: `session_manager` has no built-in binding anywhere, so plain
+//! `cargo test` never reaches this path.
 //!
-//! Covered: manager → form → review → Esc cancel with no launch (checked
-//! against the all-record list, so a short-lived shell cannot be missed);
-//! reopen → review → one `y` submit; exactly one new terminal carrying the
-//! request label; the review card drawing the connected core id; synthetic
-//! input typed at the TUI landing in exactly that incarnation; a clean
-//! detach that leaves the created shell live on the same incarnation.
-//!
-//! Not claimed: an exact guarded reattach. The current protocol has no
-//! expected-incarnation fence on `terminal.attach`, so the created shell is
-//! only observed through Core's records here.
+//! - Screen: footer, New row, form hint and the review card's `y create` are
+//!   each asserted drawn before the next key is sent.
+//! - Cancel: Esc returns to the manager with no terminal record at all and no
+//!   owned-layout write — the all-record list, so even a brief launch fails.
+//! - One creation: the open review accepts only `y`, sent once and never
+//!   retyped; then exactly one record, never two.
+//! - Identity: the live record carrying the request's workflow label is read
+//!   from Core, and `terminal.get` agrees with `terminal.list` on address,
+//!   `created_ms` and pid — that is the exact creation.
+//! - Placement: the notice names that address and the layout CAS records the
+//!   incarnation in exactly one tab at `placed`; the layout's `focus` and
+//!   `active` maps are never published by a placement, so the cancelled and
+//!   placed flows both leave them exactly as seeded (empty).
+//! - Not claimed: any interactive attach or typed marker into the managed
+//!   shell — the workflow fence opens it observe-only, so no input can land
+//!   and none is attempted. Exact guarded reattach is also not claimed
+//!   (attach has no expected-incarnation fence in the current protocol).
+//! - Detach: clean exit with restored modes, and that incarnation is still the
+//!   only record, still live.
 
 use super::*;
 
+use std::collections::BTreeMap;
 use std::fs;
 
+use hc_proto::doc::DocGetParams;
 use hc_proto::method;
 use hc_proto::terminal::TerminalParams;
 use hc_tui::operations::session;
+use hc_tui::structure::Document;
 
 /// The opt-in binding written under the fixture's own XDG config root.
 /// `prefix+m` is unbound by default (the documented example).
 const CONFIG: &str = "[keys]\nsession_manager = \"prefix+m\"\n";
 /// The manager footer drawn while it owns the key stream.
-const MANAGER: &str = "select · / search · enter inspect · ctrl+n new · esc close";
+const MANAGER: &str = "enter open · x retire · p place · s reconcile · ctrl+n new · esc close";
 /// The manager's header while the owned document has not been read yet:
 /// coverage is unknown, so a review could race the doc fetch.
 const ATTEMPTS_UNKNOWN: &str = "Attempts unavailable";
+/// The manager's New row; the opt-in binding paints it.
+const NEW_ROW: &str = "+ New session";
 /// The form's own hint line — only the creation form draws it.
 const FORM: &str = "Tab field · ←/→ choice";
 /// The review card's title and its single submit control.
 const REVIEW: &str = "Create one shell?";
 const CREATE: &str = "y create";
+/// The submit's outcomes, as `session_manager.rs` titles them; only `READY`
+/// passes this happy-path smoke.
+const READY: &str = "Session ready";
+const OUTCOMES: [&str; 8] = [
+    READY,
+    "Session exists; placement unconfirmed",
+    "Session disposition pending",
+    "Session disposition unknown",
+    "Session denied",
+    "Session failed",
+    "Session creation unavailable",
+    "Action failed",
+];
 
 /// Open the manager with the scratch-opted binding.
 const OPEN_MANAGER: &[u8] = b"\x02m";
-/// Step onto the manager's first row (`+ New session`) and open it. The
-/// manager starts with no selection, so one `j` selects that row.
-const NEW_SESSION: &[u8] = b"j\r";
+/// The reviewed-new-shell entry: documented as `Ctrl+N`, no row selection.
+const NEW_SESSION: &[u8] = b"\x0e";
 /// Form → review.
 const REVIEW_FORM: &[u8] = b"\r";
 /// Cancel before submission.
 const BACK: &[u8] = b"\x1b";
 /// The one explicit `y` that submits a reviewed shell.
 const CONFIRM: &[u8] = b"y";
+/// The doc name the app's owned layout lives under (`session_rpc`).
+const LAYOUT_DOC: &str = "hc-tui";
+/// The ledger's `placed` stage word (`Stage` is `serde(rename_all =
+/// "lowercase")`) — committed layout evidence, not an attach.
+const PLACED: &str = "placed";
 
 /// `$XDG_CONFIG_HOME/herdr/config.toml` under the fixture's own root.
 fn write_opt_in(scratch: &ScratchCore) {
     let dir = scratch.root.join("config/herdr");
     fs::create_dir_all(&dir).expect("create scratch herdr config dir");
     fs::write(dir.join("config.toml"), CONFIG).expect("write scratch herdr config");
-    assert!(
-        dir.join("config.toml").is_file(),
-        "the opt-in config was not written where hc-tui reads it"
-    );
 }
 
 /// Every terminal record, finished ones included: a shell that existed even
@@ -72,8 +98,10 @@ async fn records(client: &Client) -> Vec<hc_proto::terminal::Terminal> {
             ..ListParams::default()
         })
         .await
-        .expect("terminal.list all")
+        .expect("terminal.list")
         .terminals;
+    // The fixture's list order is not part of the contract; sort so an
+    // equality below means "the same set", never the same order.
     terminals.sort_by(|a, b| a.address.cmp(&b.address));
     terminals
 }
@@ -82,32 +110,62 @@ async fn records(client: &Client) -> Vec<hc_proto::terminal::Terminal> {
 async fn labelled(client: &Client, label: &str, value: &str) -> Vec<hc_proto::terminal::Terminal> {
     let mut terminals = client
         .terminal_list(ListParams {
-            all: false,
             labels: BTreeMap::from([(label.to_owned(), value.to_owned())]),
+            ..ListParams::default()
         })
         .await
-        .expect("terminal.list by label")
+        .expect("terminal.list")
         .terminals;
     terminals.sort_by(|a, b| a.address.cmp(&b.address));
     terminals
 }
 
-/// Pump until `pred` holds on the emulated screen — always bounded.
+/// `until_screen` over the rendered text, so every predicate here reads the
+/// same `String` the assertions below do.
 async fn until_text(tui: &Tui, vt: &mut Vt, pred: impl Fn(&str) -> bool, what: &str) {
     until_screen(tui, vt, |v| pred(&screen(v)), what).await;
 }
 
-/// `<label>: "<value>"`: every session card field is drawn with `{:?}`.
+/// The owned layout document as Core holds it now — read straight from the
+/// core, not from the TUI's cached copy.
+async fn layout_document(client: &Client) -> Document {
+    let stored = client
+        .doc_get(DocGetParams {
+            name: LAYOUT_DOC.into(),
+            on: None,
+        })
+        .await
+        .expect("doc.get hc-tui");
+    Document::decode(stored.value).expect("the owned layout document decodes")
+}
+
+/// The stored ledger entry for `request`: `(stage, address, created_ms)`.
+fn ledger_entry(document: &Document, request: &str) -> Option<(String, String, u64)> {
+    let entry = document.extra.get(session::LEDGER)?.get(request)?;
+    Some((
+        entry["stage"].as_str()?.to_owned(),
+        entry["address"].as_str()?.to_owned(),
+        entry["created_ms"].as_u64()?,
+    ))
+}
+
+/// `<label>: "<value>"` as the card draws it inside its bordered frame: the
+/// frame glyph and indent precede the label, and more chrome can follow the
+/// closing quote, so only the quoted span is returned — and only from a row
+/// where that label stands alone, never one spelled inside another value.
 fn quoted_field<'a>(screen: &'a str, label: &str) -> Option<&'a str> {
     let prefix = format!("{label}: ");
-    let line = screen
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(&prefix))?;
-    line[prefix.len()..]
-        .trim()
-        .strip_prefix('"')?
-        .strip_suffix('"')
+    for line in screen.lines() {
+        let Some(at) = line.find(&prefix) else {
+            continue;
+        };
+        if line[..at].ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        let rest = line[at + prefix.len()..].strip_prefix('"')?;
+        return rest.find('"').map(|end| &rest[..end]);
+    }
+    None
 }
 
 /// Open the manager and wait until its attempt ledger is readable: the
@@ -124,9 +182,29 @@ async fn open_ready_manager(tui: &Tui, vt: &mut Vt) {
     .await;
     let now = screen(vt);
     assert!(
-        now.contains("+ New session"),
+        now.contains(NEW_ROW),
         "the manager does not offer a new session during its opt-in binding;\n{now}"
     );
+}
+
+/// Manager → form → review, asserting each draw landed before the next key.
+async fn review_shell(tui: &Tui, vt: &mut Vt, what: &str) {
+    open_ready_manager(tui, vt).await;
+    tui.type_keys(NEW_SESSION);
+    until_text(tui, vt, |s| s.contains(FORM), what).await;
+    tui.type_keys(REVIEW_FORM);
+    until_text(
+        tui,
+        vt,
+        |s| s.contains(REVIEW) && s.contains(CREATE),
+        "review card and `y create`",
+    )
+    .await;
+}
+
+/// README-style assertion text for the create's exact facts.
+fn identity(term: &hc_proto::terminal::Terminal) -> (&str, u64, Option<u32>) {
+    (term.address.as_str(), term.created_ms, term.pid)
 }
 
 #[tokio::test]
@@ -136,15 +214,22 @@ async fn session_manager_shell_create() {
     write_opt_in(&scratch);
     let client = connect(&scratch).await;
 
-    // Preconditions from the real fixture, asserted rather than assumed:
-    // the reviewed-shell path needs `terminal.run` and the owned document
-    // CAS, and the review needs a non-empty broker identity.
+    // Runtime preconditions from the real fixture, asserted rather than
+    // assumed: the reviewed-shell path needs `terminal.run`, the owned
+    // document CAS, the label scan and the readback, and the review needs
+    // a non-empty broker identity.
     let broker_id = client.core().id.clone();
     assert!(
         !broker_id.is_empty(),
         "the scratch core must name itself (`hello.core.id`)"
     );
-    for required in [method::TERMINAL_RUN, method::DOC_GET, method::DOC_SET] {
+    for required in [
+        method::TERMINAL_RUN,
+        method::DOC_GET,
+        method::DOC_SET,
+        method::TERMINAL_GET,
+        method::TERMINAL_LIST,
+    ] {
         assert!(
             client.capabilities().has_method(required),
             "the pinned core must offer {required}"
@@ -157,21 +242,17 @@ async fn session_manager_shell_create() {
     // reporting a config diagnostic.
     until_text(&tui, &mut vt, |s| s.contains("agents"), "initial UI render").await;
 
-    // The scratch core starts with no terminals: the review has no
-    // placement anchor, so the shell is reviewed as its own new
-    // workspace — the one placement that needs no focused terminal.
+    // The scratch core starts empty, so the review has no placement anchor
+    // and reviews the shell as its own new workspace — the one placement
+    // that needs no focused terminal.
     assert!(
-        records(&client).await.is_empty(),
-        "the scratch core starts empty"
+        records(&client).await.is_empty() && layout_document(&client).await == Document::default(),
+        "the scratch core starts empty, with no owned layout"
     );
 
     // 1. Manager → form → review → cancel: nothing is sent, and the
     // manager comes back.
-    open_ready_manager(&tui, &mut vt).await;
-    tui.type_keys(NEW_SESSION);
-    until_text(&tui, &mut vt, |s| s.contains(FORM), "creation form").await;
-    tui.type_keys(REVIEW_FORM);
-    until_text(&tui, &mut vt, |s| s.contains(REVIEW), "review card").await;
+    review_shell(&tui, &mut vt, "creation form").await;
     tui.type_keys(BACK);
     until_text(
         &tui,
@@ -181,74 +262,64 @@ async fn session_manager_shell_create() {
     )
     .await;
     assert!(
-        records(&client).await.is_empty(),
-        "cancelling a review launched a terminal, even a short-lived one"
+        records(&client).await.is_empty() && layout_document(&client).await == Document::default(),
+        "cancelling a review launched a terminal or wrote the owned layout"
     );
 
-    // 2. Reopen and review again: the card names the connected core and
-    // has drawn its single submit.
-    open_ready_manager(&tui, &mut vt).await;
-    tui.type_keys(NEW_SESSION);
-    until_text(&tui, &mut vt, |s| s.contains(FORM), "second creation form").await;
-    tui.type_keys(REVIEW_FORM);
-    until_text(
-        &tui,
-        &mut vt,
-        |s| s.contains(REVIEW) && s.contains(CREATE),
-        "review card and `y create`",
-    )
-    .await;
+    // 2. Reopen and review again: the card names the connected core, keeps
+    // the directory to Core, places a new workspace, and has no anchor — a
+    // review without a focused terminal must not invent one.
+    review_shell(&tui, &mut vt, "second creation form").await;
     let card = screen(&vt);
     assert_eq!(
-        quoted_field(&card, "Core"),
-        Some(broker_id.as_str()),
-        "the review does not name the connected core;\n{card}"
-    );
-    assert!(
-        quoted_field(&card, "Current pane").is_none(),
-        "a review without a focused terminal invented an anchor;\n{card}"
-    );
-    assert_eq!(
-        quoted_field(&card, "Directory"),
-        Some("Core default"),
-        "an unanchored review must leave the directory to Core;\n{card}"
-    );
-    assert_eq!(
-        quoted_field(&card, "Placement"),
-        Some("New workspace"),
-        "without an anchor the review must place a new workspace;\n{card}"
+        (
+            quoted_field(&card, "Core"),
+            quoted_field(&card, "Directory"),
+            quoted_field(&card, "Placement"),
+            quoted_field(&card, "Current pane"),
+        ),
+        (
+            Some(broker_id.as_str()),
+            Some("Core default"),
+            Some("New workspace"),
+            None
+        ),
+        "the unanchored review card is not the reviewed shell;\n{card}"
     );
 
-    // 3. The one explicit confirm — never retried.
+    // 3. Submit exactly once. An open review accepts only `y`, so no other
+    // key can start work, and nothing here retries the key.
     tui.type_keys(CONFIRM);
+    tui.pump(&mut vt);
     until_text(
         &tui,
         &mut vt,
-        |s| s.contains("Session ready"),
-        "session notice",
+        |s| OUTCOMES.iter().any(|title| s.contains(*title)),
+        "the submit's own notice",
     )
     .await;
-    let notice = screen(&vt);
+    let outcome = screen(&vt);
     assert!(
-        !notice.contains(REVIEW),
-        "the review stayed on screen after a confirmed submit;\n{notice}"
+        outcome.contains(READY),
+        "expected a placed shell;\n{outcome}"
     );
 
-    // Exactly one terminal record, live and carrying this request's label.
+    // 4. One creation, never two: a resent submit, a retry or a recovery
+    // would leave a second record or a second incarnation.
     let after = records(&client).await;
     assert_eq!(
         after.len(),
         1,
-        "one review must leave exactly one terminal; got {:?}",
-        after.iter().map(|t| &t.address).collect::<Vec<_>>()
+        "one confirmed review must leave exactly one terminal; got {:?}",
+        after.iter().map(&identity).collect::<Vec<_>>()
     );
-    let terminal = &after[0];
-    assert_eq!(terminal.state, "live", "the created shell is not live");
-    assert!(
-        terminal.created_ms > 0,
-        "the created terminal carries no completed created_ms"
+    let created = &after[0];
+    assert_eq!(
+        (created.state.as_str(), created.created_ms > 0),
+        ("live", true),
+        "the one record is not a live program with a completed created_ms: {created:?}"
     );
-    let request = terminal
+    let request = created
         .labels
         .get(session::WORKFLOW_LABEL)
         .expect("the created terminal carries no workflow label")
@@ -257,98 +328,82 @@ async fn session_manager_shell_create() {
         !request.is_empty(),
         "the workflow label holds an empty request id"
     );
+    // The label scan agrees with the record: exactly one live incarnation.
     let tagged = labelled(&client, session::WORKFLOW_LABEL, &request).await;
     assert_eq!(
-        tagged
-            .iter()
-            .map(|t| (t.address.as_str(), t.created_ms))
-            .collect::<Vec<_>>(),
-        vec![(terminal.address.as_str(), terminal.created_ms)],
+        tagged.iter().map(&identity).collect::<Vec<_>>(),
+        vec![identity(created)],
         "one request must label exactly one live terminal"
     );
+    // `terminal.get` agrees with `terminal.list` on address, creation stamp
+    // and pid — the exact incarnation.
     let record = client
         .terminal_get(TerminalParams {
-            terminal: terminal.address.clone(),
+            terminal: created.address.clone(),
             caller: None,
         })
         .await
         .expect("terminal.get");
     assert_eq!(
-        (record.address.as_str(), record.created_ms, record.pid),
-        (terminal.address.as_str(), terminal.created_ms, terminal.pid),
+        identity(&record),
+        identity(created),
         "terminal.get and terminal.list disagree on the created identity"
     );
 
-    // 4. The created shell is the incarnation the focused pane attached to:
-    // the only terminal that can receive what this TUI types. The harness
-    // retypes while a typing attach may still be opening, so this settles
-    // rather than races; a wrong pane would keep the marker out of this
-    // record for the whole bounded window.
-    let address = record.address.clone();
-    let landed = type_until_read(
-        &tui,
-        &mut vt,
-        &client,
-        &[address.as_str()],
-        b"echo SESS1\r",
-        "SESS1",
-    )
-    .await;
-    assert_eq!(
-        landed, address,
-        "the TUI's input did not reach the created incarnation"
+    // 5. Placement proves a structural change, not a focus or size claim.
+    assert!(
+        outcome.contains(&created.address),
+        "the ready notice does not name {};\n{outcome}",
+        created.address
     );
-    until_text(
-        &tui,
-        &mut vt,
-        |s| s.contains("SESS1"),
-        "typed marker in the focused pane",
-    )
-    .await;
-    let shown = client
-        .terminal_get(TerminalParams {
-            terminal: address.clone(),
-            caller: None,
-        })
-        .await
-        .expect("terminal.get after typing");
+    let document = layout_document(&client).await;
+    let receipt = ledger_entry(&document, &request)
+        .unwrap_or_else(|| panic!("no ledger entry for the reviewed request {request}"));
     assert_eq!(
-        (shown.address.as_str(), shown.created_ms, shown.pid),
-        (record.address.as_str(), record.created_ms, record.pid),
-        "typing reached a different incarnation than the reviewed one"
+        (receipt.0.as_str(), receipt.1.as_str(), receipt.2),
+        (PLACED, created.address.as_str(), created.created_ms),
+        "the placed receipt does not name the created incarnation"
+    );
+    let holders = document.tabs.values().filter(|tab| {
+        tab.root
+            .as_ref()
+            .is_some_and(|root| root.terminals().contains(&created.address))
+    });
+    assert_eq!(
+        holders.count(),
+        1,
+        "the created shell must be in exactly one tab"
+    );
+    // A placement never publishes focus or an active tab: the document's
+    // `focus` and `active` maps are exactly the seeded empty ones. (The
+    // structural edit is `Change::NewTab`; its own `apply` leaves both
+    // untouched, so this fixture asserts exactly that.)
+    assert!(
+        document.focus.is_none() && document.active.is_empty(),
+        "placing the reviewed shell published focus or an active tab;\n{document:?}"
     );
 
-    // 5. Detach: clean exit, restored modes, the created shell untouched.
+    // 6. Detach: clean exit, restored modes, the created shell untouched.
     detach(&mut tui).await;
     let surviving = client
         .terminal_get(TerminalParams {
-            terminal: record.address.clone(),
+            terminal: created.address.clone(),
             caller: None,
         })
         .await
         .expect("terminal.get after detach");
     assert_eq!(
-        (
-            surviving.address.as_str(),
-            surviving.created_ms,
-            surviving.state.as_str(),
-            surviving.pid
-        ),
-        (
-            record.address.as_str(),
-            record.created_ms,
-            "live",
-            record.pid
-        ),
-        "detach did not leave the created shell live on its own incarnation"
+        (surviving.state.as_str(), identity(&surviving)),
+        ("live", identity(created)),
+        "detach did not leave the created shell live on its own incarnation: {surviving:?}"
     );
     let remaining = records(&client).await;
     assert_eq!(
         remaining
             .iter()
-            .map(|t| (t.address.as_str(), t.created_ms, t.state.as_str()))
+            .map(|t| (t.state.as_str(), identity(t).0, identity(t).1))
             .collect::<Vec<_>>(),
-        vec![(record.address.as_str(), record.created_ms, "live")],
+        vec![("live", created.address.as_str(), created.created_ms)],
         "detach started, ended or duplicated a terminal"
     );
 

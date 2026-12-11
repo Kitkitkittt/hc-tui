@@ -63,6 +63,11 @@ impl App {
             .map(|split| split.clamp(0.1, 0.9))
             .unwrap_or(0.5);
         let mut shell = shell;
+        let zoom_policy = if shell.transient_zoom {
+            super::shell_state::ZoomPolicy::Transient
+        } else {
+            super::shell_state::ZoomPolicy::Legacy
+        };
         if let Some(sort) = preferences.agent_panel_sort {
             shell.agent_panel_sort = sort;
         }
@@ -110,6 +115,8 @@ impl App {
             take_control_hit: ratatui::layout::Rect::default(),
             watcher,
             pane,
+            fence: None,
+            fence_retained: Default::default(),
             pane_rx,
             pane_tx,
             open_attach: open,
@@ -156,6 +163,10 @@ impl App {
                 remote_collapsed_agent_spaces,
                 sidebar_collapsed,
                 sidebar_section_split,
+                zoom: super::shell_state::ZoomState {
+                    policy: zoom_policy,
+                    ..Default::default()
+                },
                 ..ShellState::default()
             },
             sidebar_width,
@@ -258,6 +269,9 @@ impl App {
     /// size lease — is born here so no site can forget them.
     pub(crate) fn new_pane(&self) -> pane::Pane {
         let mut pane = pane::Pane::new(self.pane_tx.clone(), self.open_attach.clone());
+        if let Some(fence) = self.fence.clone() {
+            pane.set_fence(fence);
+        }
         pane.set_host_facts(self.host_facts.clone());
         pane.set_scrollback_bytes(self.shell.scrollback_limit_bytes);
         pane.set_attach_history(self.shell.attach_history_lines);

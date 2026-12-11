@@ -72,8 +72,20 @@ async fn legacy_persisted_zoom_is_ignored_and_transient_zoom_follows_input() {
         Arc::new(|_| Box::pin(std::future::pending())),
     );
     app.focus_tab(&tab);
+    assert_eq!(
+        app.effective_zoom(),
+        Some("t2"),
+        "stock Zoom reads saved geometry"
+    );
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    app.refresh_projection();
     assert_eq!(app.focused.as_deref(), Some("t2"));
-    assert!(app.shell_state.zoom.is_none(), "persisted zoom never re-applies");
+    assert_eq!(
+        app.effective_zoom(),
+        None,
+        "opt-in Zoom never reads saved geometry"
+    );
+    app.toggle_zoom_focused();
     app.focused = Some("t1".into());
     app.refresh_projection();
     assert_eq!(app.visible_panes(), ["t1"]);
@@ -367,10 +379,8 @@ async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
     // whole surface, and the covered pane keeps its last lease.
     app.focused = Some("t2".into());
     app.refresh_projection();
-    app.shell_state.zoom = Some(super::super::shell_state::TransientZoom {
-        tab: tab.clone(),
-        terminal: "t2".into(),
-    });
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    app.toggle_zoom_focused();
     term.backend_mut().resize(80, 30);
     draw(&mut app, &mut term, 1);
 

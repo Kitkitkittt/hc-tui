@@ -29,9 +29,9 @@ The defaults you'll use most:
 Settings changed with `Ctrl+B s` (theme, status indicators, sound, toast delivery) are saved to your Herdr config.
 Nothing else in that file changes. [Runtime](runtime.md) covers the prefix, lock and navigation in more detail.
 
-## Workspace layouts and sessions
+## Workspace layouts and sessions (hc-tui only)
 
-The workspace tools are opt-in, so they do not take over an existing Herdr binding. For example:
+The layout and Sessions bindings are opt-in and do not take over existing Herdr bindings. For example:
 
 ```toml
 [keys]
@@ -41,22 +41,46 @@ next_layout_profile = "alt+]"
 session_manager = "prefix+m"
 ```
 
-The layout picker selects **Classic**, **Minimal**, **Grid**, or **Dwindle** for the current workspace.
+Set `transient_zoom = true` under `[ui]` to keep zoom local to this client. With
+that option off, the existing shared tab zoom is unchanged.
+
+Choose **Choose layout...** from a tab's context menu or open the layout picker by its configured binding.
+The picker selects **Classic**, **Minimal**, **Grid**, or **Dwindle** for that workspace.
 Use `j`/`k` or the arrows, `Enter` to apply, and `Esc` to leave the saved layout unchanged.
-Classic uses the workspace's manual splits; the other profiles arrange the same terminals.
-Zoom is temporary and does not replace the saved profile.
+**Classic** uses the saved manual splits. **Minimal** shows the focused pane
+with a single-row tab bar and a sidebar hidden by default. **Grid** tiles equal cells for the
+current pane count; **Dwindle** gives the primary pane more room and recursively
+splits the rest. If a named layout cannot fit readable panes, it shows only the
+focused pane; the others are still available through pane navigation. Switching
+profiles never replaces the saved manual splits.
 
 In **Sessions**, use `/` to search or `Ctrl+N` to review a new shell. Use `Tab` and `Shift+Tab`
 to move between fields, and arrow keys to change a choice. `Enter` first shows the target,
 directory, and placement; only **y create** (or clicking that button) submits the request. `Esc`
-before submission cancels without launching a terminal. **Check existing attempt** looks up an
-unconfirmed launch by its original request, including after reopening the client. Looking it up
-never starts a replacement. If the outcome is still unknown, do not repeat the launch.
+before submission cancels without launching a terminal.
 
-The manager can return to the exact pane already attached. It refuses a fresh interactive attach
-when Core cannot guard against a replacement program at the same address. Shell creation runs on
-the directly connected Core; machines reached through that Core and agent profiles require a
-supported, authorized launch route. These limits do not change the existing Herdr bindings.
+Select an attempt by its original request in **Sessions**. Press `x` to retire
+an unclaimed reservation, `s` to reconcile an uncertain outcome from Core, or
+`p` to review the stored placement of an existing terminal. On the placement
+review, `y` applies that placement and `Esc` sends nothing. These actions never
+launch a replacement. Placed receipts record the committed layout change, not
+whether the terminal is still live or can accept input.
+
+The standard new-workspace, new-tab, and split shortcuts use the same guarded
+shell creation rules even when no new bindings are configured. When no launch
+is unresolved, the shortcut or name confirmation submits an eligible shell.
+If an earlier attempt is unresolved, review that attempt or explicitly confirm
+a distinct launch. If the set of attempts changes after review, review again.
+A newly placed shell does not take shared focus and remains read-only under
+the Core limitation below; these shortcuts do not retain stock auto-attach.
+Placement that requires promoting an existing terminal is not available on
+this guarded path.
+
+The manager can return to the exact pane already attached. A managed shell is
+read-only when Core cannot verify its incarnation before granting input or
+resize authority. Shell creation runs on the directly connected Core; machines
+reached through that Core and agent profiles require a supported, authorized
+launch route.
 
 ## Scrolling a pane
 

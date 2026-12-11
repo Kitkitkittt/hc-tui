@@ -24,6 +24,7 @@ pub(crate) enum ContextMenuAction {
     RemoveWorktree,
     ToggleGroup,
     NewTab,
+    LayoutProfile,
     RenamePane,
     ClearPaneName,
     SwapWithFocusedPane,
@@ -141,6 +142,7 @@ impl ContextMenu {
                 item("New tab", Action::NewTab),
                 item("Rename", Action::Rename),
                 item("Close", Action::Close),
+                item("Choose layout...", Action::LayoutProfile),
             ],
             ContextMenuTarget::Pane {
                 source_pane_id,

@@ -5,8 +5,20 @@
 //! connection (and therefore no `terminal.run`) was ever attempted.
 use super::*;
 use crate::input::KeybindAction as A;
+use crate::structure::Document;
 use crate::testcore;
 use hc_vt::{Action, Key, Mods};
+
+fn insert_document(app: &mut App, document: Document) {
+    app.view.documents_mut().insert(
+        super::super::shared::key(),
+        Arc::new(hc_proto::watch::Document {
+            value: serde_json::to_value(&document).unwrap(),
+            version: 1,
+            ..Default::default()
+        }),
+    );
+}
 
 fn pending(app: &mut App) {
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
@@ -19,6 +31,7 @@ fn empty_online_app() -> App {
     let mut app = app_with_terms(vec![]);
     pending(&mut app);
     app.focused = None;
+    insert_document(&mut app, Document::default());
     app.refresh_projection();
     app
 }
@@ -133,3 +146,5 @@ async fn unavailable_agent_route_is_denied_without_dispatch() {
         "a denied agent route reached the Core"
     );
 }
+
+mod consent;

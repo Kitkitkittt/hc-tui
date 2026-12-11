@@ -199,7 +199,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
         }
         Action::Edit(_)
         | Action::Create(_)
-        | Action::CreateSession(_)
+        | Action::CreateSession { .. }
+        | Action::CreateShell { .. }
+        | Action::CancelSession(_)
         | Action::ReconcileSession { .. }
         | Action::PlaceSession(_)
         | Action::Close { .. }

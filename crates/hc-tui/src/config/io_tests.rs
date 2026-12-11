@@ -79,6 +79,15 @@ fn nest_worker_terminals_parses_true_false_and_absent() {
 }
 
 #[test]
+fn transient_zoom_is_an_explicit_ui_choice() {
+    let default = load_text("[ui]\n");
+    let enabled = load_text("[ui]\ntransient_zoom = true\n");
+    assert!(!default.config.ui.transient_zoom);
+    assert!(enabled.config.ui.transient_zoom);
+    assert!(enabled.diagnostics.is_empty(), "{:?}", enabled.diagnostics);
+}
+
+#[test]
 fn herdr_only_experimental_keys_are_accepted_and_ignored() {
     let loaded = load_text("[experimental]\npane_history = true\n");
     assert!(loaded.diagnostics.is_empty());
