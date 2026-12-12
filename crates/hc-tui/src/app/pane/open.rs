@@ -23,6 +23,18 @@ impl Pane {
         else {
             return;
         };
+        if let Some(fence) = &self.fence
+            && let Err(reason) = fence.verify_attach(&spec.terminal, &attach)
+        {
+            task.abort();
+            self.drop_ownership_wire();
+            self.state = State::Gone {
+                spec,
+                reason,
+                permanent: false,
+            };
+            return;
+        }
         let term = attach.terminal();
         let incarnation = (term.created_ms, term.pid);
         // The cached screen must belong to the terminal this reply

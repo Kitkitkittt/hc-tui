@@ -76,7 +76,10 @@ fn tab_items_match_reference() {
         tab_id: "t".into(),
         workspace_id: "s".into(),
     });
-    assert_eq!(labels(&tab), ["New tab", "Rename", "Close"]);
+    assert_eq!(
+        labels(&tab),
+        ["New tab", "Rename", "Close", "Choose layout..."]
+    );
 }
 
 #[test]
@@ -164,13 +167,14 @@ fn context_menu_uses_rounded_frame_and_toggleable_shadow() {
     let area = Rect::new(0, 0, 40, 12);
     let mut with_shadow = Buffer::empty(area);
     with_shadow.set_style(area, Style::default().bg(palette.panel_bg));
-    assert!(render_context_menu_with_shadow(&mut with_shadow, &m, &palette, true).is_some());
+    let rendered = render_context_menu_with_shadow(&mut with_shadow, &m, &palette, true).unwrap();
+    let shadow_cell = (m.x + 1, rendered.rows.last().unwrap().0.bottom() + 1);
     assert_eq!(with_shadow[(m.x, m.y)].symbol(), "╭");
-    assert_eq!(with_shadow[(m.x + 1, m.y + 5)].bg, shadow_bg);
+    assert_eq!(with_shadow[shadow_cell].bg, shadow_bg);
 
     let mut no_shadow = Buffer::empty(area);
     no_shadow.set_style(area, Style::default().bg(palette.panel_bg));
     assert!(render_context_menu_with_shadow(&mut no_shadow, &m, &palette, false).is_some());
     assert_eq!(no_shadow[(m.x, m.y)].symbol(), "╭");
-    assert_eq!(no_shadow[(m.x + 1, m.y + 5)].bg, palette.panel_bg);
+    assert_eq!(no_shadow[shadow_cell].bg, palette.panel_bg);
 }

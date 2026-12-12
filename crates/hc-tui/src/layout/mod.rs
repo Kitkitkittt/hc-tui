@@ -100,7 +100,7 @@ include!("tile.rs");
 include!("navigation.rs");
 include!("tree.rs");
 mod profiles;
-pub use profiles::{LayoutProfile, grid, neighbour as profile_neighbour, preview};
+pub use profiles::{LayoutProfile, grid, preview};
 
 #[cfg(test)]
 mod tests;

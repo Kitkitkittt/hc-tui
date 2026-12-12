@@ -89,7 +89,7 @@ impl App {
     /// `layout.mobile`: under `mobile_width_threshold` the shell hides
     /// the sidebar and the switcher is the Navigate surface.
     fn mobile(&self) -> bool {
-        self.area.0 <= self.shell.mobile_width_threshold
+        super::pane_geometry::mobile_frame(self, self.area.0)
     }
 
     pub(crate) fn on_mouse(&mut self, mouse: MouseInput) {

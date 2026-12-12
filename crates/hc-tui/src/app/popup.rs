@@ -111,10 +111,7 @@ pub(super) struct PopupGesture {
 /// `overlay_panes` + `restore_overlay_after_exit`.
 pub(super) struct CommandOverlay {
     pub terminal: String,
-    /// The terminal's core `created_ms`, captured once the run lands in
-    /// the inventory — `edit::hide` needs it for the `closed` tombstone
-    /// match in `project_snapshot`.
-    pub created_ms: Option<u64>,
+    pub created_ms: u64,
     /// Same inventory-lag guard as `PopupState.seen` — the run must be
     /// observed once before disappearance counts as "exited".
     pub seen: bool,
@@ -170,7 +167,14 @@ impl App {
                     creation.params.keep = false;
                     creation.params.rm = true;
                     creation.params.env.extend(self.focused_command_env());
-                    creation.report_created = true;
+                    creation.command_pane = if self.shell_state.zoom.is_transient() {
+                        self.request_created_zoom(Instant::now())
+                    } else {
+                        Some(0)
+                    };
+                    if creation.command_pane.is_none() {
+                        return;
+                    }
                     self.submit_action(Action::Create(Box::new(creation)));
                 }
                 Err(error) => self.show_notice("Command unavailable", &error),
@@ -308,16 +312,7 @@ impl App {
     /// surface (right of the sidebar, under the tab bar) — the reference's
     /// `layout.pane_surface` in `composition.rs`.
     pub(super) fn frame_area(&self) -> Rect {
-        self.shell
-            .layout_config()
-            .layout(
-                self.area.0,
-                self.area.1,
-                self.shell_state.sidebar_collapsed,
-                super::pane_geometry::focused_tab_count(self),
-                self.sidebar_width,
-            )
-            .pane_surface
+        super::pane_geometry::shell_layout(self, self.area.0, self.area.1).pane_surface
     }
 
     /// The whole host window. Persistent floats deliberately resolve and
@@ -410,11 +405,12 @@ impl App {
         // the split collapses and prior focus/zoom return — the
         // reference's `restore_overlay_after_exit` in `app/api.rs`.
         if let Some(overlay) = &mut self.command_overlay {
-            let term = self.view.inventory.get(&overlay.terminal);
-            if let Some(term) = term {
-                overlay.seen = true;
-                overlay.created_ms = Some(term.created_ms);
-            }
+            let term = self
+                .view
+                .inventory
+                .get(&overlay.terminal)
+                .filter(|term| term.created_ms == overlay.created_ms);
+            overlay.seen |= term.is_some();
             let ended = overlay.seen
                 && matches!(self.view.link, hc_proto::watch::Link::Online)
                 && term.is_none_or(|t| t.state != "live" || t.finished_ms.is_some());
@@ -422,7 +418,7 @@ impl App {
                 let overlay = self.command_overlay.take().expect("checked above");
                 self.submit_action(Action::Forget {
                     terminal: overlay.terminal,
-                    created_ms: overlay.created_ms.unwrap_or_default(),
+                    created_ms: overlay.created_ms,
                 });
             }
         }

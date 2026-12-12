@@ -198,9 +198,55 @@ async fn shell_command_dispatches_machine_exec() {
 
 #[tokio::test]
 async fn pane_command_runs_zoomed_overlay_and_restores_on_exit() {
-    let mut app = app_with_spaces(&[("t1", "work")]);
+    // Two canonical members, and the command is invoked on the second one:
+    // a projection that predates the arm, or a first-pane fallback, then
+    // shows up as the wrong pane drawn, targeted or restored.
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
     pending(&mut app);
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    app.focused = Some("t2".into());
     app.reconcile_published_view();
+    let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
+    let key = crate::project::layout_key(None, &tab);
+    let split = json!({"type":"split","vertical":true,"ratio":0.5,
+        "first":{"type":"pane","terminal":"t1"},
+        "second":{"type":"pane","terminal":"t2"}});
+    app.view.documents_mut().insert(
+        hc_proto::watch::DocKey {
+            machine: None,
+            name: "hc-tui".into(),
+        },
+        Arc::new(hc_proto::watch::Document {
+            value: json!({"schema":1,"focus":"t2",
+                "tabs":{key.clone(): {"root": split.clone()}}}),
+            version: 1,
+            ..Default::default()
+        }),
+    );
+    app.reconcile_published_view();
+    assert_eq!(app.focused.as_deref(), Some("t2"));
+    assert_eq!(app.pane.target(), Some("t2"));
+    assert_eq!(
+        app.projection.layouts[&tab]
+            .root
+            .as_ref()
+            .unwrap()
+            .terminals(),
+        ["t1", "t2"],
+        "two canonical members"
+    );
+    let member = |address: &str| {
+        let mut terminal = crate::sidebar::fixture::term(address);
+        terminal.pid = Some(1);
+        terminal.created_ms = match address {
+            "t2" => 1,
+            "t9" => 9,
+            _ => 0,
+        };
+        terminal.labels.insert("herdr.space".into(), "work".into());
+        terminal.labels.insert("herdr.tab".into(), "tab".into());
+        terminal
+    };
     let mut rx = operations(&mut app);
     core_id(&mut app, "core-fake-1");
     let server = tokio::spawn(async move {
@@ -208,8 +254,9 @@ async fn pane_command_runs_zoomed_overlay_and_restores_on_exit() {
         core.read_hello().await;
         core.answer_hello(true, &["doc.get", "doc.set", "terminal.run"], &[])
             .await;
-        let mut version = 3u64;
-        let mut written = json!({"schema": 1});
+        let mut version = 1u64;
+        let mut written = json!({"schema": 1, "focus": "t2"});
+        let mut created = None;
         let mut sets = 0;
         while sets < 2 {
             let req = core.read_request().await;
@@ -231,44 +278,102 @@ async fn pane_command_runs_zoomed_overlay_and_restores_on_exit() {
                     written = req["params"]["value"].clone();
                     version += 1;
                     sets += 1;
+                    if created.is_none() {
+                        created = Some(written.clone());
+                    }
                     core.reply(&req["id"], json!({"version": version})).await;
                 }
                 other => panic!("unexpected request {other}"),
             }
         }
-        // The second doc.set is the Forget CAS: the split collapsed back
-        // to a single pane, zoom cleared, focus back on the survivor,
-        // and the exited terminal tombstoned.
+        // The creation split the invoked pane, not the tab's first member:
+        // t9 hangs off t2's old leaf. The command publishes no focus, so
+        // the shared focus stays t2 and nothing persists a zoom.
+        let created = created.expect("one creation write");
+        assert_eq!(
+            created["tabs"][&key]["root"],
+            json!({"type":"split","vertical":true,"ratio":0.5,
+                "first":{"type":"pane","terminal":"t1"},
+                "second":{"type":"split","vertical":false,"ratio":0.5,
+                    "first":{"type":"pane","terminal":"t2"},
+                    "second":{"type":"pane","terminal":"t9"}}})
+        );
+        assert_eq!(created["focus"], "t2");
+        assert!(created["tabs"][&key].get("zoomed").is_none());
+        // The second write is the Forget CAS: t9 tombstoned and the split
+        // collapsed back to the two members, with the shared focus still on
+        // the pane the command covered.
         assert_eq!(written["closed"]["t9"], 9);
-        let tab = written["tabs"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap();
-        assert_eq!(tab["root"], json!({"type": "pane", "terminal": "t1"}));
-        assert_eq!(tab["focused"], "t1");
-        assert!(tab["zoomed"].is_null() || tab.get("zoomed").is_none());
+        assert_eq!(
+            written["tabs"][&key]["root"],
+            json!({"type":"split","vertical":true,"ratio":0.5,
+                "first":{"type":"pane","terminal":"t1"},
+                "second":{"type":"pane","terminal":"t2"}})
+        );
+        assert_eq!(written["focus"], "t2");
     });
+
     app.run_custom_command(&command(CustomCommandAction::Pane, "echo hi"));
     settle(&mut app).await;
-    // The written creation registers the overlay for its terminal.
+    // The written creation registers the overlay for its terminal. An
+    // arming needs an exact live inventory record, so the receipt alone
+    // neither zooms nor moves the input target.
     let overlay = app.command_overlay.as_ref().expect("pane overlay tracked");
     assert_eq!(overlay.terminal, "t9");
-    // The run lands in the inventory, then the program exits and `rm`
-    // drops it — the reconcile forgets it from the layout.
-    let mut t9 = crate::sidebar::fixture::term("t9");
-    t9.created_ms = 9;
-    t9.labels.insert("herdr.space".into(), "work".into());
-    t9.labels.insert("herdr.tab".into(), "tab".into());
-    let mut t1 = crate::sidebar::fixture::term("t1");
-    t1.labels.insert("herdr.space".into(), "work".into());
-    t1.labels.insert("herdr.tab".into(), "tab".into());
-    app.view.inventory_mut().replace(2, vec![t1.clone(), t9]);
+    assert!(!overlay.seen, "no inventory record was observed yet");
+    assert_eq!(app.effective_zoom(), None, "receipt alone cannot zoom");
+    assert_eq!(
+        app.pane.target(),
+        Some("t2"),
+        "input stays on the invoked pane"
+    );
+    // The run's first inventory appearance arms the overlay, and that one
+    // re-finalization makes every consumer agree with input: the drawn
+    // pane, the attach target and the local focus name the command pane,
+    // not the projection built before it existed.
+    app.view
+        .inventory_mut()
+        .replace(2, vec![member("t1"), member("t2"), member("t9")]);
     app.reconcile_published_view();
     assert!(app.command_overlay.is_some(), "live overlay terminal keeps");
-    app.view.inventory_mut().replace(3, vec![t1]);
+    assert_eq!(app.effective_zoom(), Some("t9"));
+    assert_eq!(
+        app.projection.snapshot.focused_pane_id.as_deref(),
+        Some("t9")
+    );
+    assert_eq!(app.pane.target(), Some("t9"), "input follows the command");
+    assert_eq!(app.focused.as_deref(), Some("t9"));
+    let infos =
+        super::super::pane_geometry::pane_infos(&app, ratatui::layout::Rect::new(0, 0, 80, 24));
+    assert_eq!(infos.len(), 1, "the overlay covers the whole tab");
+    assert_eq!(infos[0].id, "t9", "the drawn pane is the command's");
+    // The program exits and `rm` drops its terminal: the reconcile forgets
+    // it, returns focus to the pane the command covered — the second
+    // member, not the first — and the other member survives.
+    app.view
+        .inventory_mut()
+        .replace(3, vec![member("t1"), member("t2")]);
     app.reconcile_published_view();
+    assert_eq!(app.effective_zoom(), None);
+    assert_eq!(
+        app.focused.as_deref(),
+        Some("t2"),
+        "restores the prior pane"
+    );
+    assert_eq!(
+        app.pane.target(),
+        Some("t2"),
+        "input returns to the invoked pane"
+    );
+    assert!(
+        app.projection.layouts[&tab]
+            .root
+            .as_ref()
+            .unwrap()
+            .terminals()
+            .contains(&"t1".to_owned()),
+        "the other member survives the collapse"
+    );
     assert!(
         app.command_overlay.is_none(),
         "the exited overlay submits Forget"

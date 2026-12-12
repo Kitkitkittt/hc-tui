@@ -3,7 +3,7 @@ use super::*;
 use crate::chrome::panes::{PaneInfo, SplitBorder};
 use ratatui::layout::Rect;
 
-pub(super) fn focused_tab_count(app: &App) -> usize {
+fn focused_tab_count(app: &App) -> usize {
     app.projection
         .snapshot
         .focused_workspace_id
@@ -26,14 +26,7 @@ pub(super) fn pane_infos(app: &App, surface: Rect) -> Vec<PaneInfo> {
         .focused_tab_id
         .as_ref()
         .and_then(|id| app.projection.layouts.get(id));
-    if let Some(zoomed) = tab.and_then(|t| {
-        t.view_root().and_then(|root| {
-            app.shell_state.zoomed_terminal(
-                app.projection.snapshot.focused_tab_id.as_deref(),
-                |id| root.terminals().iter().any(|member| member == id),
-            )
-        })
-    }) {
+    if let Some(zoomed) = app.effective_zoom() {
         let multiple = tab
             .and_then(|t| t.root.as_ref())
             .is_some_and(|r| r.terminals().len() > 1);
@@ -70,11 +63,64 @@ pub(super) fn pane_infos(app: &App, surface: Rect) -> Vec<PaneInfo> {
             is_focused: true,
         }]
     };
-    crate::chrome::panes::apply_pane_chrome(
+    let mut infos = crate::chrome::panes::apply_pane_chrome(
         infos,
         app.shell.pane_borders,
         app.shell.pane_gaps,
         app.shell.pane_outer_borders,
+    );
+    if tab.is_some_and(|tab| tab.presentation.is_some())
+        && infos.len() > 1
+        && infos.iter().any(|info| {
+            let content = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
+            content.width < crate::layout::LayoutProfile::MIN_TILE_WIDTH || content.height < 2
+        })
+        && let Some(index) = infos.iter().position(|info| info.is_focused)
+    {
+        let info = infos.swap_remove(index);
+        return crate::chrome::panes::apply_pane_chrome(
+            vec![PaneInfo {
+                rect: surface,
+                borders: Default::default(),
+                ..info
+            }],
+            app.shell.pane_borders,
+            app.shell.pane_gaps,
+            app.shell.pane_outer_borders,
+        );
+    }
+    infos
+}
+
+fn minimal(app: &App) -> bool {
+    app.current_layout_profile() == crate::layout::LayoutProfile::Minimal
+}
+
+pub(super) fn effective_sidebar_collapsed(app: &App) -> bool {
+    (minimal(app) && !app.sidebar_collapsed_manual) || app.shell_state.sidebar_collapsed
+}
+
+pub(super) fn mobile_frame(app: &App, cols: u16) -> bool {
+    !minimal(app) && cols <= app.shell.mobile_width_threshold
+}
+
+pub(super) fn shell_layout(
+    app: &App,
+    cols: u16,
+    rows: u16,
+) -> crate::chrome::snapshot::ClientShellLayout {
+    let config = app.shell.layout_config();
+    let config = if minimal(app) {
+        config.minimal()
+    } else {
+        config
+    };
+    config.layout(
+        cols,
+        rows,
+        effective_sidebar_collapsed(app),
+        focused_tab_count(app),
+        app.sidebar_width,
     )
 }
 
@@ -88,10 +134,7 @@ pub(super) fn split_borders(app: &App, surface: Rect) -> Vec<SplitBorder> {
     else {
         return vec![];
     };
-    let zoomed = app.shell_state.zoom.as_ref().is_some_and(|zoom| {
-        Some(zoom.tab.as_str()) == app.projection.snapshot.focused_tab_id.as_deref()
-    });
-    if zoomed {
+    if app.effective_zoom().is_some() {
         return vec![];
     }
     let Some(root) = tab.view_root() else {
@@ -137,13 +180,7 @@ pub(super) fn inner_for(
 }
 
 pub(crate) fn pane_inner(app: &mut App, cols: u16, rows: u16) -> Rect {
-    let layout = app.shell.layout_config().layout(
-        cols,
-        rows,
-        app.shell_state.sidebar_collapsed,
-        focused_tab_count(app),
-        app.sidebar_width,
-    );
+    let layout = shell_layout(app, cols, rows);
     let infos = pane_infos(app, layout.pane_surface);
     let info = infos.iter().find(|p| p.is_focused).unwrap_or(&infos[0]);
     let pane = app.displayed_pane(&info.id).unwrap_or(&app.pane);

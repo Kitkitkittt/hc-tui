@@ -10,9 +10,21 @@ impl App {
     /// keeps its active attach until Enter accepts a new workspace.
     pub(super) fn desired_spec(&self) -> Option<Spec> {
         self.focused.clone().map(|terminal| Spec {
+            role: self.focused_role(&terminal),
             terminal,
-            role: Role::Active,
         })
+    }
+
+    /// The role the focused wire may take. A managed terminal never takes
+    /// `Active` — the attach has no expected-incarnation guard, so an
+    /// input/size viewer could bind a replacement. A proven one is
+    /// presented read-only; an unproven one is left to `Pane::spawn`,
+    /// which refuses with the reason on screen.
+    fn focused_role(&self, address: &str) -> Role {
+        match &self.fence {
+            Some(fence) if fence.verdict(address).managed() => Role::Observe,
+            _ => Role::Active,
+        }
     }
 
     /// Keep the pane aimed at the desired spec and the sidebar's

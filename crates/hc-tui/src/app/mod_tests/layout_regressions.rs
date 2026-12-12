@@ -72,14 +72,229 @@ async fn legacy_persisted_zoom_is_ignored_and_transient_zoom_follows_input() {
         Arc::new(|_| Box::pin(std::future::pending())),
     );
     app.focus_tab(&tab);
+    assert_eq!(
+        app.effective_zoom(),
+        Some("t2"),
+        "stock Zoom reads saved geometry"
+    );
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    app.refresh_projection();
     assert_eq!(app.focused.as_deref(), Some("t2"));
-    assert!(app.shell_state.zoom.is_none(), "persisted zoom never re-applies");
+    assert_eq!(
+        app.effective_zoom(),
+        None,
+        "opt-in Zoom never reads saved geometry"
+    );
+    app.toggle_zoom_focused();
     app.focused = Some("t1".into());
     app.refresh_projection();
     assert_eq!(app.visible_panes(), ["t1"]);
     let infos =
         super::super::pane_geometry::pane_infos(&app, ratatui::layout::Rect::new(0, 0, 80, 24));
     assert_eq!(infos[0].id, "t1");
+}
+
+/// Classic (persisted) Zoom toggles against what the frame shows. The
+/// projection publishes `zoomed` for the current focus while any saved
+/// name is still a member, so a saved marker naming another member keeps
+/// both panes drawn zoomed on whatever is focused. One Zoom must therefore
+/// clear that marker, not compare the saved name against itself.
+#[tokio::test]
+async fn classic_zoom_clears_a_saved_marker_naming_another_member() {
+    use crate::input::KeybindAction as A;
+    use crate::operations::{Change, Outcome, Written};
+    use hc_proto::watch::{DocKey, Document};
+    use serde_json::json;
+
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
+    app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
+    let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
+    let key = crate::project::layout_key(None, &tab);
+    let split = json!({"type":"split","vertical":true,"ratio":0.5,
+        "first":{"type":"pane","terminal":"t1"},
+        "second":{"type":"pane","terminal":"t2"}});
+    let store = |app: &mut App, value: serde_json::Value, version: u64| {
+        app.view.documents_mut().insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(Document {
+                value,
+                version,
+                ..Default::default()
+            }),
+        );
+    };
+    store(
+        &mut app,
+        json!({"schema":1,"focus":"t1",
+            "tabs":{key.clone(): {"root": split, "focused": "t1"}}}),
+        1,
+    );
+    app.reconcile_published_view();
+    assert_eq!(app.effective_zoom(), None, "nothing is saved yet");
+    let mut panes = app.visible_panes();
+    panes.sort();
+    assert_eq!(panes, ["t1", "t2"]);
+
+    // Apply the edit the app submits and hand the write back exactly as the
+    // real store would: decode the stored document, apply the change, hand
+    // back the written version. No core, no replay.
+    let write = |app: &mut App, change: Change| {
+        let edit = app.layout_edit(change).expect("the focused tab has a tree");
+        let current = app.view.documents[&DocKey {
+            machine: None,
+            name: "hc-tui".into(),
+        }]
+            .clone();
+        let mut document = crate::structure::Document::decode(current.value.clone()).unwrap();
+        edit.apply(&mut document).unwrap();
+        app.on_operation(Some(Ok(Outcome::Written(Box::new(Written {
+            core: app.view.core.as_ref().unwrap().id.clone(),
+            document,
+            version: current.version + 1,
+            created: None,
+        })))));
+        // The store's write lands as the accepted document; reproject it so
+        // the frame reads the marker the write just stored.
+        app.reconcile_published_view();
+    };
+
+    // Zoom t1: the marker and the frame agree.
+    write(&mut app, Change::Zoom("t1".into()));
+    assert_eq!(app.effective_zoom(), Some("t1"));
+    assert_eq!(app.visible_panes(), ["t1"]);
+    assert_eq!(
+        app.view.documents[&DocKey {
+            machine: None,
+            name: "hc-tui".into()
+        }]
+            .value["tabs"][&key]["zoomed"],
+        json!("t1")
+    );
+
+    // Cycle to the other member: the frame still zooms (the saved name is
+    // a member), so both panes share the tab while the marker names t1.
+    app.on_action(A::CyclePaneNext, app.area.0);
+    assert_eq!(app.focused.as_deref(), Some("t2"));
+    assert_eq!(app.effective_zoom(), Some("t2"));
+
+    // One Zoom on t2 clears the stale saved marker and restores both panes.
+    write(&mut app, Change::Zoom("t2".into()));
+    assert_eq!(app.effective_zoom(), None, "the saved marker is cleared");
+    let mut panes = app.visible_panes();
+    panes.sort();
+    assert_eq!(panes, ["t1", "t2"], "both panes return");
+    assert_eq!(app.focused.as_deref(), Some("t2"));
+    assert!(
+        app.view.documents[&DocKey {
+            machine: None,
+            name: "hc-tui".into()
+        }]
+            .value["tabs"][&key]
+            .get("zoomed")
+            .is_none_or(serde_json::Value::is_null)
+    );
+}
+/// A saved marker can name a pane this publish no longer lists: the stored
+/// tree keeps it (a hidden member), the projection prunes it and draws the
+/// tab after pruning. The toggle's first press must read the marker against
+/// that drawn membership — the marker is stale, so the press arms the pane
+/// the frame shows instead of clearing a marker nobody sees.
+#[tokio::test]
+async fn classic_zoom_on_a_pruned_marker_arms_the_focused_pane() {
+    use crate::operations::{Change, Outcome, Written};
+    use hc_proto::watch::{DocKey, Document};
+    use serde_json::json;
+
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work"), ("t3", "work")]);
+    let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
+    let key = crate::project::layout_key(None, &tab);
+    let store = |app: &mut App, value: serde_json::Value| {
+        app.view.documents_mut().insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(Document {
+                value,
+                version: 1,
+                ..Default::default()
+            }),
+        );
+    };
+    store(
+        &mut app,
+        json!({"schema":1,"focus":"t2",
+            "tabs":{key.clone(): {"root":{"type":"split","vertical":true,"ratio":0.5,
+                "first":{"type":"pane","terminal":"t1"},
+                "second":{"type":"split","vertical":false,"ratio":0.5,
+                    "first":{"type":"pane","terminal":"t2"},
+                    "second":{"type":"pane","terminal":"t3"}}},
+                "focused":"t2","zoomed":"t1"}}}),
+    );
+    // t1 leaves the inventory with no saved-tree edit: the stored root keeps
+    // it, the frame draws t2 and t3.
+    let terms: Vec<_> = ["t2", "t3"]
+        .iter()
+        .map(|address| {
+            let mut term = crate::sidebar::fixture::term(address);
+            term.labels.insert("herdr.space".into(), "work".into());
+            term.labels.insert("herdr.tab".into(), "tab".into());
+            term
+        })
+        .collect();
+    app.view.inventory_mut().replace(1, terms);
+    app.reconcile_published_view();
+    app.focused = Some("t2".into());
+    app.refresh_projection();
+    let mut panes = app.visible_panes();
+    panes.sort();
+    assert_eq!(panes, ["t2", "t3"]);
+    assert_eq!(
+        app.projection.layouts[&tab].zoomed, None,
+        "the projection drops the hidden marker"
+    );
+    assert_eq!(
+        app.view.documents[&DocKey {
+            machine: None,
+            name: "hc-tui".into()
+        }]
+            .value["tabs"][&key]["zoomed"],
+        json!("t1"),
+        "the stored tree still saves t1"
+    );
+
+    // The first press arms the pane the frame shows.
+    let edit = app
+        .layout_edit(Change::Zoom("t2".into()))
+        .expect("the focused tab has a tree");
+    let current = app.view.documents[&DocKey {
+        machine: None,
+        name: "hc-tui".into(),
+    }]
+        .clone();
+    let mut document = crate::structure::Document::decode(current.value.clone()).unwrap();
+    edit.apply(&mut document).unwrap();
+    app.on_operation(Some(Ok(Outcome::Written(Box::new(Written {
+        core: app.view.core.as_ref().unwrap().id.clone(),
+        document,
+        version: current.version + 1,
+        created: None,
+    })))));
+    app.reconcile_published_view();
+    assert_eq!(app.effective_zoom(), Some("t2"), "one press arms t2");
+    assert_eq!(app.visible_panes(), ["t2"]);
+    assert_eq!(
+        app.view.documents[&DocKey {
+            machine: None,
+            name: "hc-tui".into()
+        }]
+            .value["tabs"][&key]["zoomed"],
+        json!("t2")
+    );
 }
 
 #[tokio::test]
@@ -367,10 +582,8 @@ async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
     // whole surface, and the covered pane keeps its last lease.
     app.focused = Some("t2".into());
     app.refresh_projection();
-    app.shell_state.zoom = Some(super::super::shell_state::TransientZoom {
-        tab: tab.clone(),
-        terminal: "t2".into(),
-    });
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    app.toggle_zoom_focused();
     term.backend_mut().resize(80, 30);
     draw(&mut app, &mut term, 1);
 

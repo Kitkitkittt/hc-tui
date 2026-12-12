@@ -300,6 +300,9 @@ impl App {
     ) -> bool {
         match read {
             crate::clipboard::ClipboardRead::Image(image) => {
+                // A managed target is consumed, not forwarded: the image
+                // read is the gesture's whole effect there, and its path is
+                // never typed into the shell either.
                 self.submit_image_upload(target, image);
                 true
             }
@@ -328,22 +331,54 @@ impl App {
         );
     }
 
+    /// This publish's creation-safety gate for `terminal`, if any: an
+    /// address the managed-shell fence knows is never a legitimate image
+    /// destination. The fence is refreshed after every publish, so this
+    /// reads the same gate that refused its ownership wire — a terminal
+    /// that turned out managed after the keyboard was already handed over.
+    fn image_target_is_managed(&self, terminal: &str) -> bool {
+        self.fence.as_ref().is_some_and(|fence| {
+            !matches!(
+                fence.verdict(terminal),
+                super::workflow_fence::Verdict::Unmanaged
+            )
+        })
+    }
+
     /// The upload through the operations store, off the UI path: one
     /// `terminal.put` by default, or acknowledged pieces when the core
     /// offers `put_chunks` and this image crosses an SSH link to a
     /// terminal on that core. Over the core's 8 MB bound the key is
     /// consumed with a notice — like the reference's oversized-payload
     /// drop.
+    ///
+    /// A managed target is refused here, after the asynchronous clipboard
+    /// read and before anything is submitted: no `terminal.put` and no
+    /// `terminal.put_begin`. The target was resolved when the gesture
+    /// started; the read ran off the loop, so the publish may have proved
+    /// it managed meanwhile — that transition is exactly this check. The
+    /// terminal stays visible read-only and the gesture is explained, not
+    /// silently dropped.
     fn submit_image_upload(
         &mut self,
         target: ImagePasteTarget,
         image: crate::clipboard::ClipboardImage,
     ) {
+        let terminal = target.terminal().to_owned();
+        if self.image_target_is_managed(target.terminal()) {
+            // One notice for every managed target, whatever the fence's
+            // proof state: the reason is about what the upload may do (claim
+            // the program's lifetime), not about which fact is missing.
+            self.show_notice(
+                "Image paste unavailable",
+                "A managed shell never receives an uploaded image; use an ordinary terminal",
+            );
+            return;
+        }
         if image.bytes.len() > crate::clipboard::MAX_CLIPBOARD_IMAGE_BYTES {
             self.image_too_large_notice();
             return;
         }
-        let terminal = target.terminal().to_owned();
         let Some(created_ms) = self.view.inventory.get(&terminal).map(|t| t.created_ms) else {
             self.show_notice(
                 "Image paste unavailable",

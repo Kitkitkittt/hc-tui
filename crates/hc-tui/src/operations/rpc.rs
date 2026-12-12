@@ -5,12 +5,55 @@ use hc_proto::{
     terminal::TerminalParams,
 };
 
+pub(super) fn ordinary_shell(creation: &Creation) -> bool {
+    creation.params.on.is_none()
+        && creation.params.argv.is_empty()
+        && creation.params.line.is_none()
+        && creation.promotion.is_none()
+}
+
+/// Whether a failed CAS definitely did not write or lost its reply.
+#[derive(Debug)]
+pub(super) enum CasError {
+    NotWritten(String),
+    Unobserved(String),
+}
+
+impl std::fmt::Display for CasError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotWritten(reason) | Self::Unobserved(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// A fresh read on every attempt preserves opaque fields and unrelated
 /// concurrent edits. A connection failure is never treated as a conflict.
 pub(super) async fn update(
     client: &Client,
     apply: impl Fn(&mut Document) -> Result<(), String>,
 ) -> Result<Written, String> {
+    update_typed(client, apply)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(super) async fn update_typed(
+    client: &Client,
+    mut apply: impl FnMut(&mut Document) -> Result<(), String>,
+) -> Result<Written, CasError> {
+    try_update(client, |document| apply(document).map(|()| true))
+        .await?
+        .ok_or_else(no_change)
+}
+
+/// The CAS loop over one document. An apply that reports `false` changed
+/// nothing, so this returns `None` without storing an override or sending
+/// `doc.set` — never a conflict, never a retry.
+pub(super) async fn try_update(
+    client: &Client,
+    mut apply: impl FnMut(&mut Document) -> Result<bool, String>,
+) -> Result<Option<Written>, CasError> {
     for _ in 0..8 {
         let current = client
             .doc_get(DocGetParams {
@@ -18,12 +61,21 @@ pub(super) async fn update(
                 on: None,
             })
             .await
-            .map_err(|e| e.to_string())?;
-        let mut document = Document::decode(current.value)?;
-        apply(&mut document)?;
-        let value = serde_json::to_value(&document).map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
-            return Err("Layout exceeds the core's document limit".into());
+            .map_err(|e| CasError::NotWritten(e.to_string()))?;
+        let mut document = Document::decode(current.value).map_err(CasError::NotWritten)?;
+        if !apply(&mut document).map_err(CasError::NotWritten)? {
+            return Ok(None);
+        }
+        let value =
+            serde_json::to_value(&document).map_err(|e| CasError::NotWritten(e.to_string()))?;
+        if serde_json::to_vec(&value)
+            .map_err(|e| CasError::NotWritten(e.to_string()))?
+            .len()
+            > 1024 * 1024
+        {
+            return Err(CasError::NotWritten(
+                "Layout exceeds the core's document limit".into(),
+            ));
         }
         match client
             .doc_set(DocSetParams {
@@ -34,27 +86,74 @@ pub(super) async fn update(
             })
             .await
         {
-            Ok(result) => {
-                return Ok(Written {
+            Ok(result) if current.version.checked_add(1) == Some(result.version) => {
+                return Ok(Some(Written {
                     core: client.core().id.clone(),
                     document,
                     version: result.version,
                     created: None,
-                });
+                }));
+            }
+            Ok(result) => {
+                return Err(CasError::Unobserved(format!(
+                    "Layout version {} was acknowledged after version {}; the write may have landed",
+                    result.version, current.version
+                )));
             }
             Err(CallError::Rpc(error))
                 if error.is_kind(hc_proto::jsonrpc::error_kind::CONFLICT) =>
             {
                 continue;
             }
+            Err(
+                error @ (CallError::Timeout
+                | CallError::Closed
+                | CallError::Protocol(_)
+                | CallError::Shape(_)),
+            ) => {
+                return Err(CasError::Unobserved(format!(
+                    "Layout write failed: {error}; the write may have landed"
+                )));
+            }
             Err(error) => {
-                return Err(format!(
+                return Err(CasError::NotWritten(format!(
                     "Layout write failed: {error}; the write was not replayed"
-                ));
+                )));
             }
         }
     }
-    Err("Layout kept changing; retry the action".into())
+    Err(CasError::NotWritten(
+        "Layout kept changing; retry the action".into(),
+    ))
+}
+
+/// `update_typed`'s outcome for an apply that changed nothing. Every
+/// unrelated caller's apply always writes, so this is unreachable there.
+fn no_change() -> CasError {
+    CasError::NotWritten("Nothing to write".into())
+}
+
+/// One fresh read of the owned document at its version.
+pub(super) struct Snapshot {
+    pub(super) document: Document,
+    pub(super) version: u64,
+}
+
+/// The fresh read a caller stages its own CAS over, or `None` when the
+/// document could not be read at all.
+pub(super) async fn settle(client: &Client) -> Option<Snapshot> {
+    let current = client
+        .doc_get(DocGetParams {
+            name: "hc-tui".into(),
+            on: None,
+        })
+        .await
+        .ok()?;
+    let document = Document::decode(current.value).ok()?;
+    Some(Snapshot {
+        document,
+        version: current.version,
+    })
 }
 
 pub(super) async fn run(
@@ -68,6 +167,9 @@ pub(super) async fn run(
     let client = cached.as_ref().expect("connected above");
     if request.core.is_empty() || client.core().id != request.core {
         return Err("Core identity changed; wait for the inventory to reconnect".into());
+    }
+    if matches!(&request.action, Action::Create(creation) if ordinary_shell(creation)) {
+        return Err(super::session::UNMANAGED_BLOCKED.into());
     }
     if matches!(&request.action, Action::Create(_) | Action::Close { .. }) {
         if !client.capabilities().has_method("doc.set") {
@@ -126,26 +228,18 @@ pub(super) async fn run(
             "doc.set",
             "terminal.keep",
         ],
-        // The reviewed launch validates against a fresh document and scans
-        // the workflow label before the intent is claimed; a promotion also
-        // adopts, labels and keeps through the ordinary agreement.
-        Action::CreateSession(request) => {
-            if request.creation.promotion.is_some() {
-                &[
-                    "doc.get",
-                    "doc.set",
-                    "terminal.run",
-                    "terminal.list",
-                    "terminal.get",
-                    "terminal.label",
-                    "terminal.keep",
-                ]
-            } else {
-                &["doc.get", "doc.set", "terminal.run", "terminal.list"]
-            }
-        }
+        Action::CreateSession { .. } | Action::CreateShell { .. } => &[
+            "doc.get",
+            "doc.set",
+            "terminal.run",
+            "terminal.get",
+            "terminal.list",
+        ],
+        Action::CancelSession(_) => &["doc.get", "doc.set"],
         Action::ReconcileSession { .. } => &["doc.get", "doc.set", "terminal.get", "terminal.list"],
-        Action::PlaceSession(_) => &["doc.get", "doc.set", "terminal.get"],
+        Action::PlaceSession(_) | Action::PlaceProvenSession { .. } => {
+            &["doc.get", "doc.set", "terminal.get"]
+        }
     };
     for method in required {
         if let Some(reason) = client.explain_unavailable(method) {
@@ -153,9 +247,17 @@ pub(super) async fn run(
         }
     }
     match request.action {
-        Action::Edit(edit) => update(client, |document| edit.apply(document))
-            .await
-            .map(|w| Outcome::Written(Box::new(w))),
+        Action::Edit(edit) => {
+            // A no-op against the authoritative document — a resize with no
+            // eligible split, for example — writes nothing: no stored tab
+            // override, no `doc.set`, no failure. `try_update` re-reads and
+            // re-applies after a conflict, so a conflict that turns the edit
+            // into a no-op writes nothing either.
+            try_update(client, |document| edit.apply(document))
+                .await
+                .map(|written| written.map_or(Outcome::Done, |w| Outcome::Written(Box::new(w))))
+                .map_err(|error| error.to_string())
+        }
         Action::Create(mut creation) => {
             super::adoption::prepare(client, &mut creation).await?;
             let current = client
@@ -182,7 +284,11 @@ pub(super) async fn run(
                     name
                 };
             }
-            let address = terminal.address.clone();
+            let created = creation.command_pane.map(|seq| CommandPaneReceipt {
+                seq,
+                terminal: terminal.address.clone(),
+                created_ms: terminal.created_ms,
+            });
             let mut edit = creation.edit;
             match &mut edit.change {
                 Change::Split { terminal: id, .. } | Change::NewTab { terminal: id, .. } => {
@@ -191,7 +297,7 @@ pub(super) async fn run(
                 _ => return Err("Invalid creation placement".into()),
             }
             update(client, |document| {
-                edit.apply(document)?;
+                edit.apply_with_focus(document, creation.command_pane.unwrap_or_default() == 0)?;
                 if let Some(proposal) = &creation.space_adoption {
                     document
                         .adoptions
@@ -219,7 +325,7 @@ pub(super) async fn run(
             })
             .await
             .map(|mut written| {
-                written.created = creation.report_created.then_some(address);
+                written.created = created;
                 Outcome::Written(Box::new(written))
             })
         }
@@ -298,8 +404,11 @@ pub(super) async fn run(
                                 .or_insert_with(|| tab.clone());
                         }
                         edit::hide(document, &terminal, created_ms);
+                        // `hide` already published the surviving pane of the
+                        // closed tab. Only an emptied workspace still needs
+                        // the adjacent tab's focus, in this same CAS write.
                         if document.focus.is_none() {
-                            document.focus = next.clone();
+                            document.publish_focus_after_close(next.clone());
                         }
                         Ok(())
                     })
@@ -308,16 +417,39 @@ pub(super) async fn run(
             }
             Ok(last.map_or(Outcome::Done, |w| Outcome::Written(Box::new(w))))
         }
-        action @ (Action::CreateSession(_)
-        | Action::ReconcileSession { .. }
-        | Action::PlaceSession(_)) => match action {
-            Action::CreateSession(request) => super::session_rpc::run(client, *request).await,
-            Action::ReconcileSession { identity } => {
-                super::session_rpc::reconcile(client, *identity).await
-            }
-            Action::PlaceSession(place) => super::session_rpc::place_existing(client, *place).await,
-            _ => unreachable!("matched above"),
-        },
+        Action::CreateSession {
+            request,
+            placement,
+            acknowledged,
+        }
+        | Action::CreateShell {
+            request,
+            placement,
+            acknowledged,
+        } => {
+            let Some(placement) = placement else {
+                return Err("This launch was not reviewed; review it before submitting".into());
+            };
+            super::session_dispatch::run(
+                client,
+                *request,
+                *placement,
+                super::session_launch::Consent::acknowledging(acknowledged),
+            )
+            .await
+        }
+        // A retirement keeps its own identity and disposition: a lost
+        // receipt is `Unknown`, never a generic success.
+        Action::CancelSession(cancel) => super::session_cancel::cancel(client, &cancel).await,
+        Action::ReconcileSession { identity } => {
+            super::session_settle::reconcile(client, *identity).await
+        }
+        Action::PlaceSession(identity) => {
+            super::session_place::place_stored(client, *identity).await
+        }
+        Action::PlaceProvenSession { identity, proof } => {
+            super::session_place::place_proven(client, *identity, *proof).await
+        }
         action => rpc_actions::run_action(client, action).await,
     }
 }
@@ -366,5 +498,5 @@ pub(super) fn validate_creation(creation: &Creation, document: &Document) -> Res
         }
         _ => return Err("Invalid creation placement".into()),
     }
-    edit.apply(&mut probe)
+    edit.apply(&mut probe).map(|_| ())
 }

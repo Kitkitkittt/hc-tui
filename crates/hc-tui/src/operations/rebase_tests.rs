@@ -103,6 +103,9 @@ fn closing_focus_uses_its_own_tab_before_lexically_earlier_tabs() {
     assert_eq!(document.focus.as_deref(), Some("t3"));
 }
 
+/// A stale split placement is refused before `terminal.run`. The creation is
+/// a `keys.command` `type = "pane"` split (its one-shot line is set), the
+/// caller that still reaches this path.
 #[tokio::test]
 async fn stale_split_placement_is_rejected_before_terminal_run() {
     let (mut store, mut core) = store();
@@ -121,11 +124,16 @@ async fn stale_split_placement_is_rejected_before_terminal_run() {
     });
     store
         .submit(request(Action::Create(Box::new(Creation {
-            params: Default::default(),
+            params: RunParams {
+                line: Some("cargo watch".into()),
+                keep: false,
+                rm: true,
+                ..Default::default()
+            },
             edit: mutation,
             promotion: None,
             space_adoption: None,
-            report_created: false,
+            command_pane: Some(0),
             order: vec![],
         }))))
         .unwrap();

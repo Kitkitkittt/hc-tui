@@ -26,6 +26,24 @@ impl App {
     /// are unchanged skips the rebuild but still runs the cheap
     /// post-steps (title, copy/float focus).
     pub(super) fn refresh_projection(&mut self) {
+        self.track_focus();
+        self.rebuild_projection();
+        // Transient zoom: arm a created pane once its tab is published, and
+        // drop an overlay whose terminal left the focused tab. Arming moves
+        // the local focus to that pane, which the projection just built
+        // still predates — rebuild once more so the title, the copy/float
+        // focus and every draw agree with the pane input now uses. Only the
+        // projection is redone: the publish bookkeeping above already ran.
+        if self.settle_transient_zoom() {
+            self.rebuild_projection();
+        }
+        self.finalize_focus();
+    }
+
+    /// The focus bookkeeping one publish owes: the prior pane and the
+    /// agents-list reveal. Runs once per finalize, so a rebuild demanded
+    /// later in the same pass cannot count the move twice.
+    fn track_focus(&mut self) {
         if self.focused != self.last_focus {
             self.previous_pane = self.last_focus.clone();
             self.last_focus = self.focused.clone();
@@ -34,6 +52,11 @@ impl App {
             // the focused pane from this one comparison.
             self.shell_state.reveal_focused_agent = true;
         }
+    }
+
+    /// The incremental projection build for the current focus, skipped when
+    /// every input is unchanged.
+    fn rebuild_projection(&mut self) {
         let opts = self.read_options();
         if !self
             .project_cache
@@ -52,6 +75,11 @@ impl App {
                 .projections
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Everything the settled focus owes its consumers: the status and
+    /// title, the copy-mode and float owners, and the tab bar's zoom mark.
+    fn finalize_focus(&mut self) {
         self.update_tab_status(Instant::now());
         self.update_window_title();
         // The reference's `apply_active_snapshot` copy arms: pane loss
@@ -62,9 +90,6 @@ impl App {
         // `reconcile_popups` sees the publish.
         self.close_stale_worker_popup();
         self.sync_float_focus();
-        // Transient zoom: arm a created pane once its tab is published, and
-        // drop an overlay whose terminal left the focused tab.
-        self.settle_transient_zoom();
         // Keep the tab bar's `Z` marker: it reflects the effective transient
         // zoom only, never persisted geometry, so parity outside persistence
         // is unchanged.
@@ -85,10 +110,17 @@ impl App {
     /// tests can publish a synthetic `self.view` through the same path.
     pub(super) fn reconcile_published_view(&mut self) {
         self.fence_chrome_core();
-        if let Some(navigator) = self.navigator.as_mut().filter(|nav| nav.session_manager) {
-            navigator.recovery = crate::operations::session::recoverable(&self.view).ok();
-        }
+        // The publish's gate lands before any attach or resize path below
+        // can open on facts that no longer prove the recorded incarnation.
+        self.install_fence();
+        // The session manager re-reads the scoped ledger, its receipts and
+        // its recovery card before any action can press a stale row.
+        self.refresh_session_manager();
         self.follow_shared_focus();
+        // A command that still owns the overlay returns to the pane it
+        // covered before the generic lost-pane/worker fallbacks below can
+        // pick an arbitrary sibling.
+        self.restore_ended_command_focus();
         self.focus_visible_worker_parent();
         // The dead pane's context survives the reprojection for the
         // fallback below — a transient inventory view can precede the
@@ -239,6 +271,67 @@ impl App {
         // A focus request alone cannot acknowledge unseen output. Source only
         // acknowledges a matching surface after it has actually been drawn.
         self.sched.mark_dirty(Instant::now());
+    }
+}
+
+impl App {
+    /// Derive this publish's fence and install its `Arc` on every owned
+    /// pane before the pass may attach, resize or route on it.
+    ///
+    /// Pins are custody, per Core: a publish naming a Core seeds `of` from
+    /// exactly *that* Core's retained set, so switching authority never
+    /// carries one Core's address into another's gate, and switching away
+    /// and back re-derives the same fence instead of releasing a learned
+    /// address through the gap. A publish naming no Core keeps the map
+    /// untouched and seeds from the last installed fence: an identity gap
+    /// cannot release an address that fence already gated. Every pane
+    /// the app owns gets the publish's exact `Arc` here: one created earlier
+    /// (before its terminal turned managed) is revoked by `set_fence`, and
+    /// one created later through `new_pane` already carries it. Floats are
+    /// their `size_leases` entry.
+    pub(super) fn install_fence(&mut self) {
+        let core = self
+            .view
+            .core
+            .as_ref()
+            .map(|core| core.id.clone())
+            .filter(|id| !id.is_empty());
+        // A nameless publish cannot release any Core's pin. It seeds from
+        // the pins the last installed fence carried, so the gate only ever
+        // tightens through an identity gap; no Core's retained set is
+        // touched. A named publish seeds from exactly its own Core's set,
+        // so authority never crosses and a switch back re-derives it.
+        let retained = match &core {
+            Some(core) => self.fence_retained.get(core).cloned().unwrap_or_default(),
+            None => self
+                .fence
+                .as_ref()
+                .map(|fence| fence.pins())
+                .unwrap_or_default(),
+        };
+        let fence = Arc::new(workflow_fence::Fence::of(&self.view, retained));
+        if let Some(core) = core {
+            self.fence_retained.insert(core, fence.pins());
+        }
+        self.pane.set_fence(Arc::clone(&fence));
+        if let Some(popup) = self.popup.as_mut() {
+            popup.pane.set_fence(Arc::clone(&fence));
+        }
+        if let Some(peek) = self.peek.as_mut() {
+            peek.pane.set_fence(Arc::clone(&fence));
+        }
+        for pane in self.observers.values_mut() {
+            pane.set_fence(Arc::clone(&fence));
+        }
+        self.size_leases.retain(|id, pane| {
+            if fence.verdict(id).managed() {
+                return false;
+            }
+            pane.set_fence(Arc::clone(&fence));
+            true
+        });
+        // A new pane inherits exactly the same gate as the retained panes.
+        self.fence = Some(fence);
     }
 }
 

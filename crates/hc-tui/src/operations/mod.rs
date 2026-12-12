@@ -2,12 +2,21 @@
 //! writes and terminal creation are never automatically replayed.
 mod adoption;
 mod edit;
+mod guarded_layout;
 mod keep;
 mod rebase;
 mod rpc;
 mod rpc_actions;
 pub mod session;
+mod session_cancel;
+mod session_dispatch;
+mod session_fence;
+mod session_launch;
+mod session_ledger;
+mod session_place;
 mod session_rpc;
+mod session_settle;
+mod session_shared;
 
 #[cfg(test)]
 mod session_tests;
@@ -26,9 +35,9 @@ pub struct Creation {
     /// identity and chosen label. `None` for creates inside existing spaces.
     pub space_adoption: Option<crate::structure::Adoption>,
     pub order: Vec<String>,
-    /// Report the spawned terminal on `Written.created` — the `pane`
-    /// command tracks it as an overlay that restores on exit.
-    pub report_created: bool,
+    /// A pane-command request. Zero retains the legacy persisted zoom;
+    /// nonzero identifies the initiating client's transient overlay.
+    pub command_pane: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -91,15 +100,33 @@ pub struct Member {
 pub enum Action {
     Edit(Edit),
     Create(Box<Creation>),
-    /// An explicitly reviewed session launch (`session::review(...).submit()`).
-    /// One `terminal.run` per request; never replayed.
-    CreateSession(Box<session::SessionRequest>),
+    /// Retire the exact stored `Reserved` attempt a caller read, comparing
+    /// its identity and claimant inside the CAS. The original request id is
+    /// kept, so a lost reply leaves one attempt to reconcile, never a retry.
+    CancelSession(Box<session::SessionCancel>),
+    /// Dispatch a reviewed placement at most once for this request.
+    CreateSession {
+        request: Box<session::SessionRequest>,
+        placement: Option<Box<session::Placement>>,
+        acknowledged: Vec<String>,
+    },
+    /// The same reviewed dispatch, entered through a shell shortcut.
+    CreateShell {
+        request: Box<session::SessionRequest>,
+        placement: Option<Box<session::Placement>>,
+        acknowledged: Vec<String>,
+    },
     /// Settle a stored intent from the core's records. Never launches.
     ReconcileSession {
         identity: Box<session::Recoverable>,
     },
-    /// Place an accepted existing terminal (`session::place`). Never launches.
-    PlaceSession(Box<session::PlaceRequest>),
+    /// Place an exact stored attempt without launching or changing labels.
+    PlaceSession(Box<session::Recoverable>),
+    /// Place a stored split with the exact anchor disclosed by recovery review.
+    PlaceProvenSession {
+        identity: Box<session::Recoverable>,
+        proof: Box<session::PlacementProof>,
+    },
     Close {
         terminals: Vec<(String, u64)>,
         memberships: BTreeMap<String, (String, String)>,
@@ -208,7 +235,7 @@ pub enum Outcome {
         terminal: String,
         path: String,
     },
-    /// A session submit or reconcile: its durable identity and status.
+    /// A session launch, reconciliation or placement result.
     Session(Box<session::SessionResult>),
 }
 
@@ -239,9 +266,13 @@ pub struct Written {
     pub core: String,
     pub document: Document,
     pub version: u64,
-    /// The terminal a `Create` spawned, when the creation asked for it
-    /// (`keys.command` type="pane" tracks it as the overlay pane).
-    pub created: Option<String>,
+    pub created: Option<CommandPaneReceipt>,
+}
+
+pub struct CommandPaneReceipt {
+    pub seq: u64,
+    pub terminal: String,
+    pub created_ms: u64,
 }
 
 pub struct Store {
@@ -261,6 +292,23 @@ fn action_deadline(action: &Action) -> std::time::Duration {
     }
 }
 
+fn session_identity(action: &Action) -> Option<session::Recoverable> {
+    match action {
+        Action::CreateSession {
+            request, placement, ..
+        }
+        | Action::CreateShell {
+            request, placement, ..
+        } => placement
+            .as_deref()
+            .map(|placement| session_ledger::record_for(request, placement.clone())),
+        Action::ReconcileSession { identity }
+        | Action::PlaceSession(identity)
+        | Action::PlaceProvenSession { identity, .. } => Some((**identity).clone()),
+        _ => None,
+    }
+}
+
 impl Store {
     pub fn new(open: OpenRpc) -> Self {
         let (send, mut receive) = mpsc::channel::<Request>(16);
@@ -268,14 +316,28 @@ impl Store {
         let task = tokio::spawn(async move {
             let mut client = None;
             while let Some(request) = receive.recv().await {
+                let identity = session_identity(&request.action);
                 let work = tokio::time::timeout(
                     action_deadline(&request.action),
                     rpc::run(&open, &mut client, request),
                 )
-                .await
-                .unwrap_or_else(|_| {
-                    Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
-                });
+                .await;
+                let work = match work {
+                    Ok(work) => work,
+                    Err(_) => {
+                        client = None;
+                        let note =
+                            "Action timed out; its outcome may be unknown. It was not replayed.";
+                        match identity {
+                            Some(identity) => Ok(session_rpc::outcome(
+                                identity,
+                                session::SessionStatus::Unknown(note.into()),
+                                None,
+                            )),
+                            None => Err(note.into()),
+                        }
+                    }
+                };
                 if work.is_err() {
                     client = None;
                 }

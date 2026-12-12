@@ -8,15 +8,23 @@
 //! `terminal.run.on` live in this core's alias namespace. [`resolve_on`] is
 //! the only conversion. An alias or a title is never identity.
 //!
-//! **Durability.** The intent ledger is an additive [`LEDGER`] member of the
+//! **Durability.** The attempt ledger is an additive [`LEDGER`] member of the
 //! existing owned `hc-tui` document — no second document and no watcher seam;
 //! it is already watched, so [`recoverable`] enumerates unresolved attempts
-//! from a fresh start. The intent is CAS-written before the launch.
+//! from a fresh start. An attempt is `Reserved` (its reviewed identity,
+//! cwd, program and canonical placement) through one CAS write, then claimed:
+//! its original invocation sends `terminal.run` exactly once only after its
+//! own successful claim reply. See `session_ledger` for the stages and
+//! `session_rpc`/`session_settle` for the calls.
 //!
-//! **Never replayed.** `terminal.run` is called once per request. A lost
-//! reply, a lost layout acknowledgement, or a reopened store settles the
-//! record from `terminal.get` or a workflow-label scan. A missing record is
-//! `Unknown`, never a retry and never a failure claim.
+//! **Never replayed.** A request id never launches again. A lost claim, run
+//! or placement acknowledgement is `Unknown` and is reconciled from Core's
+//! own records; a missing record proves nothing and is never a retry.
+//!
+//! **Explicit distinct consent.** An intentionally separate launch under an
+//! unresolved attempt is refused unless every unresolved request id on this
+//! core and route was acknowledged, and that exact set still matches inside
+//! the reservation CAS. No lease, takeover or read-back-then-send exists.
 //!
 //! **Fail closed.** A remote start is refused: `terminal.run` targets a
 //! machine by its mutable alias, and no conditional stable-id launch exists
@@ -25,23 +33,36 @@
 //! pinned schema lack. An approved agent route needs a verified Fabric grant.
 //! Each is reported with nothing sent.
 use super::*;
-use crate::structure::Document;
-
-use hc_proto::{machine::MachineView, watch::View};
+use hc_proto::{
+    machine::MachineView,
+    watch::{Link, View},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeMap;
 
-/// The ledger member of the owned `hc-tui` document.
-pub const LEDGER: &str = "sessions";
-
-/// The label every launched terminal carries; a recovery scans for exactly
-/// this value under this key. It holds the request id, never a title.
-pub const WORKFLOW_LABEL: &str = "hc-tui.session";
+pub use super::session_fence::{
+    ManagedPlacement, ManagedRefused, ManagedSession, managed_at, managed_local,
+};
+pub use super::session_ledger::{
+    Finished, LEDGER, NewTab, Placement, PlacementReceipt, Recoverable, SplitPlacement,
+    WORKFLOW_LABEL, receipt, recent_receipts, recent_retirements, recoverable, unresolved,
+};
+pub(crate) use super::session_ledger::{Stage, ledger, unresolved_on};
+pub use super::session_place::{PlacementProof, SplitAnchor};
 
 /// Why an exact resume cannot be offered under the current protocol.
 pub const RESUME_BLOCKED: &str = "exact resume unsupported: attach has no expected-incarnation fence, so a \
      replacement could receive input";
+
+/// Why a legacy create is refused when the managed path cannot run it. The
+/// reviewed `Review::submit()` path is the only launch; see the open
+/// release blocker in `docs/progress.md`.
+pub const UNMANAGED_BLOCKED: &str = "legacy creation unsupported: a new tab or split without a reviewed \
+     session has no claimable request id, so nothing was sent";
+
+/// Why a stored split reviewed before the anchor was persisted cannot be
+/// recovered: its address alone cannot fence the incarnation behind it.
+pub const LEGACY_SPLIT_BLOCKED: &str = "legacy split placement unsupported: the stored plan has only \
+     the target address, and no reviewed incarnation that would prove the live terminal behind it";
 
 /// Why a remote start is refused under the current protocol.
 pub const REMOTE_BLOCKED: &str = "remote start unsupported: terminal.run targets a machine by mutable alias \
@@ -94,14 +115,6 @@ impl Application {
     }
 }
 
-/// An accepted existing terminal, placed through the same seam as a submit.
-#[derive(Clone)]
-pub struct PlaceRequest {
-    /// The accepted identity: its address and `created_ms` are the fence.
-    pub facts: SessionFacts,
-    pub request: SessionRequest,
-}
-
 /// One reviewed launch: the manager's reviewed [`Creation`] carried
 /// verbatim plus its authoritative target and application.
 #[derive(Clone)]
@@ -112,6 +125,10 @@ pub struct SessionRequest {
     pub application: Application,
     pub cwd: String,
     pub creation: Creation,
+    /// The exact identity of an existing split target, sampled from the live
+    /// watch before review and carried into the persisted plan. It is never
+    /// read again after the launch.
+    pub split_anchor: Option<SplitAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,95 +158,6 @@ pub struct SessionFacts {
     pub address: String,
     pub created_ms: u64,
     pub pid: Option<u32>,
-}
-
-/// The ledger's timing for one request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Stage {
-    /// Written before `terminal.run`; the launch may not have reached it.
-    Intent,
-    /// The core returned the terminal (or a scan found it); not placed.
-    Created,
-    /// The structural edit is in the owned layout.
-    Placed,
-    /// No ambiguity remains; kept, never replayed.
-    Settled,
-}
-
-/// One durable intent, stored and enumerated without a serialized
-/// [`Creation`] (which is not a wire type).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Recoverable {
-    pub(crate) core: String,
-    pub(crate) route: Route,
-    pub(crate) request: String,
-    pub(crate) stage: Stage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) address: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) created_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) note: String,
-    /// The reviewed working directory: part of the context fingerprint that
-    /// keeps a blind identical re-create from being the default.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) cwd: String,
-    /// The reviewed program (`argv`), likewise.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) argv: Vec<String>,
-    /// The origin process epoch the record was written under. A later
-    /// observation on a different epoch means this core restarted, so the
-    /// stored address/`created_ms`/pid can describe another incarnation.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) epoch: String,
-    #[serde(flatten)]
-    pub(crate) extra: BTreeMap<String, Value>,
-}
-
-impl Recoverable {
-    pub fn core(&self) -> &str {
-        &self.core
-    }
-    pub fn route(&self) -> &Route {
-        &self.route
-    }
-    pub fn request(&self) -> &str {
-        &self.request
-    }
-    pub fn note(&self) -> &str {
-        &self.note
-    }
-    pub fn facts(&self) -> Option<SessionFacts> {
-        Some(SessionFacts {
-            core: self.core.clone(),
-            route: self.route.clone(),
-            request: self.request.clone(),
-            address: self.address.clone()?,
-            created_ms: self.created_ms?,
-            pid: self.pid,
-        })
-    }
-    /// The status this stored record supports, with no new information.
-    pub fn status(&self) -> SessionStatus {
-        match (self.stage, self.facts()) {
-            (Stage::Settled, _) => SessionStatus::Failed(note_or(self, "settled")),
-            (_, Some(facts)) if self.stage == Stage::Placed => SessionStatus::Ready(facts),
-            (_, Some(facts)) => SessionStatus::Unplaced(facts),
-            (Stage::Intent, None) => SessionStatus::Pending,
-            _ => SessionStatus::Unknown(note_or(self, "awaiting core record")),
-        }
-    }
-}
-
-fn note_or(record: &Recoverable, fallback: &str) -> String {
-    if record.note.is_empty() {
-        fallback.to_owned()
-    } else {
-        record.note.clone()
-    }
 }
 
 /// A submit's or a reconcile's status.
@@ -267,20 +195,98 @@ impl std::fmt::Debug for SessionResult {
     }
 }
 
-/// A reviewed intent: submitting it is the only path to a launch, and it may
-/// be consumed exactly once.
-pub struct Review(SessionRequest);
+/// A reviewed launch: submitting it is the only path to a launch, and it
+/// may be consumed exactly once. It carries the exact unresolved request ids
+/// its confirmation acknowledged, compared again inside the reservation CAS.
+pub struct Review {
+    request: SessionRequest,
+    /// The placement derived once, from the reviewed view's document. Submit
+    /// carries it, so dispatch never re-derives the target tab from a later
+    /// live read.
+    placement: Placement,
+    acknowledged: Vec<String>,
+}
 
 impl Review {
     pub fn request(&self) -> &SessionRequest {
-        &self.0
+        &self.request
+    }
+    /// The reviewed placement, as derived from the document at review time.
+    pub fn placement(&self) -> &Placement {
+        &self.placement
     }
     /// Submit exactly once.
     pub fn submit(self) -> Action {
-        Action::CreateSession(Box::new(self.0))
+        Action::CreateSession {
+            request: Box::new(self.request),
+            placement: Some(Box::new(self.placement)),
+            acknowledged: self.acknowledged,
+        }
     }
+
+    /// Submit an ordinary form creation through the same reserved/claimed
+    /// authority, carrying this review's placement and acknowledged set.
+    pub fn submit_shell(self) -> Action {
+        Action::CreateShell {
+            request: Box::new(self.request),
+            placement: Some(Box::new(self.placement)),
+            acknowledged: self.acknowledged,
+        }
+    }
+    /// The exact unresolved request ids on this core and route that the
+    /// caller must show before submitting an intentionally separate launch.
+    pub fn acknowledged(&self) -> &[String] {
+        &self.acknowledged
+    }
+
     /// Cancel before submission: nothing is written, sent or launched.
     pub fn cancel(self) {}
+}
+
+/// One reviewed retirement: the exact stored record the caller read, plus
+/// the claimant token this invocation will write the retirement under.
+pub struct SessionCancel {
+    /// The exact record the caller read: its identity, stage and claimant are
+    /// compared inside the CAS, so a claim or replacement in between refuses.
+    pub recorded: Recoverable,
+    /// This invocation's own token. Comparing it inside the CAS proves the
+    /// record is still the exact reservation that was read.
+    pub claimant: String,
+}
+
+/// Retire a stored, still-`Reserved` attempt without a launch: an exact CAS
+/// to `NotDispatched`. It reads the live view only to prove the core this
+/// attempt belongs to is the connected one, and never claims or sends.
+pub fn retract(view: &View, identity: &Recoverable) -> Result<Action, ReviewDenied> {
+    let core = view
+        .core
+        .as_ref()
+        .map(|core| core.id.as_str())
+        .unwrap_or_default();
+    if core.is_empty() || core != identity.core {
+        return Err(ReviewDenied::fix("Core identity changed; review again"));
+    }
+    if view.link != Link::Online || view.rpc != Link::Online {
+        return Err(ReviewDenied::fix("The core connection is not online"));
+    }
+    if identity.stage != Stage::Reserved {
+        return Err(ReviewDenied::Blocked(
+            "Only an unclaimed reservation can be retired; reconcile this attempt instead".into(),
+        ));
+    }
+    // The record must not already name a terminal: that would be a launch
+    // this path must reconcile, not retire hopefully.
+    if identity.address.is_some() || identity.created_ms.is_some() {
+        return Err(ReviewDenied::Blocked(
+            "This attempt already names a terminal; reconcile it instead".into(),
+        ));
+    }
+    Ok(Action::CancelSession(Box::new(SessionCancel {
+        recorded: identity.clone(),
+        // Minted here, not read from the record: a reply-less write leaves
+        // the attempt unretired and still named by its original id.
+        claimant: fresh_request_id().map_err(ReviewDenied::fix)?,
+    })))
 }
 
 /// The alias a route must name for `terminal.run.on`. Remote starts are
@@ -296,45 +302,6 @@ pub fn resolve_on(
     }
 }
 
-/// The ledger stored in the owned document. Absent is empty; a present but
-/// malformed member is a hard error — no prior intent may be dropped or
-/// silently replaced.
-pub(super) fn ledger(document: &Document) -> Result<BTreeMap<String, Recoverable>, String> {
-    match document.extra.get(LEDGER) {
-        None => Ok(BTreeMap::new()),
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|e| format!("malformed session ledger: {e}")),
-    }
-}
-
-pub(super) fn set_ledger(document: &mut Document, records: &BTreeMap<String, Recoverable>) {
-    if let Ok(value) = serde_json::to_value(records) {
-        document.extra.insert(LEDGER.to_owned(), value);
-    }
-}
-
-/// Unresolved attempts on this core, from the watched document — the
-/// fresh-start enumeration. `Err` means the ledger could not be read (an
-/// unsupported layout schema or a malformed member), so the caller must say
-/// coverage is unknown rather than show an empty list.
-pub fn recoverable(view: &View) -> Result<Vec<Recoverable>, String> {
-    let Some(core) = view.core.as_ref().map(|c| c.id.clone()) else {
-        return Ok(Vec::new());
-    };
-    // A failed or missing read is unknown coverage, never an empty list.
-    let document = super::session_rpc::owned(view)?;
-    // Only attempts whose terminal is not known placed are recoverable: a
-    // placed session must never block or re-offer an explicit future one.
-    let mut records: Vec<_> = ledger(&document)?
-        .into_values()
-        .filter(|record| {
-            record.core == core && matches!(record.stage, Stage::Intent | Stage::Created)
-        })
-        .collect();
-    records.sort_by(|a, b| a.request.cmp(&b.request));
-    Ok(records)
-}
-
 /// Why an exact interactive resume of `identity` cannot be offered yet. It
 /// is a refusal reason, not a launch: `terminal.attach` cannot fence the
 /// expected incarnation, so a replacement could receive reviewed input.
@@ -343,41 +310,159 @@ pub fn resume_refusal(identity: &Recoverable) -> &'static str {
     RESUME_BLOCKED
 }
 
-/// Adopt a terminal this core already runs into the owned layout, using the
-/// same placement seam a submit uses. Nothing is launched and nothing is
-/// inferred: the caller names the accepted address and incarnation, and the
-/// placement is fenced against it before any structural edit. A refused or
-/// lost placement reports `Denied`/`Unplaced` with no second launch.
-pub fn place(
-    request: SessionRequest,
-    address: String,
-    created_ms: u64,
-    pid: Option<u32>,
-) -> Result<Action, String> {
-    if request.request.is_empty() {
-        return Err("The request needs an opaque id".into());
+/// Read the stored placement and, for a split, observe the exact live anchor
+/// on the current watch. This is disclosure only; it sends no RPC.
+pub fn review_stored_placement(
+    view: &View,
+    identity: &Recoverable,
+) -> Result<Option<SplitAnchor>, ReviewDenied> {
+    let core = view
+        .core
+        .as_ref()
+        .map(|c| c.id.as_str())
+        .unwrap_or_default();
+    if core.is_empty() || core != identity.core {
+        return Err(ReviewDenied::fix("Core identity changed; review again"));
     }
-    if address.is_empty() || address.contains('/') {
-        return Err("Only an exact local terminal of this core can be placed".into());
+    if view.link != Link::Online || view.rpc != Link::Online {
+        return Err(ReviewDenied::fix("The core connection is not online"));
     }
-    if let Err(reason) = resolve_on(&request.target.route, None) {
-        return Err(reason);
+    if let Err(reason) = resolve_on(&identity.route, view.machines.as_deref()) {
+        return Err(ReviewDenied::Blocked(reason));
     }
-    // `created_ms` is the incarnation fence: absent is never promotable.
-    if created_ms == 0 {
-        return Err("The terminal has no observed incarnation".into());
+    if identity.stage != Stage::Created {
+        return Err(ReviewDenied::Blocked(
+            "Only a created, unplaced attempt can be placed".into(),
+        ));
     }
-    Ok(Action::PlaceSession(Box::new(PlaceRequest {
-        facts: SessionFacts {
-            core: request.target.core.clone(),
-            route: request.target.route.clone(),
-            request: request.request.clone(),
-            address,
-            created_ms,
-            pid,
-        },
-        request,
-    })))
+    if identity.facts().is_none() {
+        return Err(ReviewDenied::Blocked(
+            "This attempt has no exact terminal to place yet".into(),
+        ));
+    }
+    let Some(placement) = identity.placement() else {
+        return Err(ReviewDenied::Blocked(
+            "This attempt has no reviewed placement to apply".into(),
+        ));
+    };
+    if placement.split.is_some() == placement.new_tab.is_some() || placement.receipt.is_some() {
+        return Err(ReviewDenied::Blocked(
+            "The stored placement cannot be applied".into(),
+        ));
+    }
+    // The stored tab must still be the document's canonical tab.
+    let document = super::session_rpc::owned(view).map_err(ReviewDenied::fix)?;
+    let (layout_tab, layout_space) =
+        super::rebase::canonical(&document, &placement.tab, &placement.space);
+    if layout_tab != placement.tab || layout_space != placement.space {
+        return Err(ReviewDenied::fix(
+            "The stored placement is no longer canonical",
+        ));
+    }
+    let Some(split) = placement.split.as_ref() else {
+        return Ok(None);
+    };
+    if split.target.contains('/') {
+        return Err(ReviewDenied::fix(
+            "The stored split target is not a local address",
+        ));
+    }
+    // The reviewed identity was frozen with the plan. A record written before
+    // it existed has only an address, which proves nothing about the live
+    // terminal behind that address, so it is refused rather than completed
+    // from the current watch.
+    let Some(reviewed) = split.anchor.as_ref() else {
+        return Err(ReviewDenied::Blocked(LEGACY_SPLIT_BLOCKED.into()));
+    };
+    if reviewed.address != split.target {
+        return Err(ReviewDenied::fix(
+            "The stored split anchor names another target; review again",
+        ));
+    }
+    // The split is offered only when the durable tab root still holds the
+    // reviewed target leaf: a rootless tab is never rebuilt from inventory.
+    super::guarded_layout::recovered_split_root(
+        &document,
+        &placement.tab,
+        &placement.space,
+        &split.target,
+    )
+    .map_err(ReviewDenied::fix)?;
+    // Disclosure is the persisted identity, and only when the live record is
+    // still exactly that incarnation.
+    let live = live_split_anchor(view, &split.target).map_err(|()| {
+        ReviewDenied::fix("The stored split anchor is not live in the current view")
+    })?;
+    if &live != reviewed {
+        return Err(ReviewDenied::fix(
+            "The stored split anchor was replaced since review; the placement is refused",
+        ));
+    }
+    Ok(Some(reviewed.clone()))
+}
+
+/// The exact anchor a *launch review* freezes from the live watch.
+fn watched_split_anchor(view: &View, target: &str) -> Result<SplitAnchor, ReviewDenied> {
+    live_split_anchor(view, target)
+        .map_err(|()| ReviewDenied::fix("The exact split anchor is not live in the current view"))
+}
+
+/// What the live watch reports for `target`: the exact address, `created_ms`
+/// and pid of a live local terminal. The caller decides what an absent one
+/// means; the anchor is never assembled from anything but those values.
+fn live_split_anchor(view: &View, target: &str) -> Result<SplitAnchor, ()> {
+    if view.inventory.is_stale() || target.contains('/') {
+        return Err(());
+    }
+    view.inventory
+        .get(target)
+        .filter(|terminal| terminal.address == target && terminal.state == "live")
+        .and_then(|terminal| {
+            let pid = terminal.pid?;
+            (terminal.created_ms != 0 && pid != 0).then(|| SplitAnchor {
+                address: terminal.address.clone(),
+                created_ms: terminal.created_ms,
+                pid,
+            })
+        })
+        .ok_or(())
+}
+
+/// Confirm only the anchor disclosed by the review. The backend revalidates
+/// both terminal identities before every document CAS attempt.
+pub fn place_stored(
+    view: &View,
+    identity: &Recoverable,
+    anchor: Option<SplitAnchor>,
+) -> Result<Action, ReviewDenied> {
+    if review_stored_placement(view, identity)? != anchor {
+        return Err(ReviewDenied::fix("The split anchor changed; review again"));
+    }
+    let Some(anchor) = anchor else {
+        // No split: a plain new-tab placement needs no live anchor.
+        if identity
+            .placement()
+            .is_some_and(|placement| placement.split.is_some())
+        {
+            return Err(ReviewDenied::fix(
+                "The stored split has no reviewed anchor; review again",
+            ));
+        }
+        return Ok(Action::PlaceSession(Box::new(identity.clone())));
+    };
+    let facts = identity
+        .facts()
+        .ok_or_else(|| ReviewDenied::fix("This attempt has no exact terminal to place"))?;
+    Ok(Action::PlaceProvenSession {
+        identity: Box::new(identity.clone()),
+        proof: Box::new(PlacementProof {
+            request: identity.request().to_owned(),
+            core: identity.core().to_owned(),
+            route: identity.route().clone(),
+            facts,
+            anchor: Some(anchor),
+        }),
+    })
 }
 
 /// Reconcile a stored identity. It never launches.
@@ -387,8 +472,10 @@ pub fn settle(identity: Recoverable) -> Action {
     }
 }
 
-/// Review a form's intent against the live view. It reads the view and the
-/// watched ledger only; nothing is sent.
+/// Review a launch against the live view. It reads the view and the watched
+/// ledger only; nothing is sent. An unresolved attempt elsewhere does not
+/// block the review: distinct consent is compared inside the reservation
+/// CAS, against the exact ids this review shows.
 pub fn review(view: &View, mut request: SessionRequest) -> Result<Review, ReviewDenied> {
     let core = view
         .core
@@ -403,6 +490,9 @@ pub fn review(view: &View, mut request: SessionRequest) -> Result<Review, Review
     }
     if let Err(reason) = resolve_on(&request.target.route, view.machines.as_deref()) {
         return Err(ReviewDenied::Blocked(reason));
+    }
+    if request.creation.params.on.is_some() {
+        return Err(ReviewDenied::Blocked(REMOTE_BLOCKED.into()));
     }
     if request.application.argv() != request.creation.params.argv
         || (request.creation.params.argv.is_empty()
@@ -429,45 +519,54 @@ pub fn review(view: &View, mut request: SessionRequest) -> Result<Review, Review
     if let Some(existing) = live_for(view, &request) {
         return Err(ReviewDenied::Existing(Box::new(existing)));
     }
-    let document = crate::project::layout_document(view)
-        .map_err(|e| ReviewDenied::fix(format!("Layout unavailable: {e}")))?;
+    let document = super::session_rpc::owned(view).map_err(ReviewDenied::fix)?;
     let records = ledger(&document).map_err(ReviewDenied::fix)?;
-    let identity = record_for(&request);
     if records.contains_key(&request.request) {
         return Err(ReviewDenied::fix(
             "This request was already submitted; reconcile it instead",
         ));
     }
-    // Any unresolved attempt on this core and route blocks every new
-    // review: a reopened draft uses new request, tab and workspace
-    // identities, and a changed placement name, cwd or program proves
-    // nothing while the earlier launch's outcome is unknown.
-    if let Some(open) = records
-        .values()
-        .find(|record| open_attempt(record, &identity))
-    {
-        return Err(ReviewDenied::Blocked(format!(
-            "Session start is blocked until this core's unfinished attempt \
-             ({}) is reconciled: create a replacement only after that \
-             attempt is known",
-            open.request
-        )));
+    // The split's exact incarnation is frozen from the current watch before
+    // the plan is derived, so the persisted plan carries the identity this
+    // review observed and never one read again later.
+    if let Change::Split { target, .. } = &request.creation.edit.change {
+        let anchor = watched_split_anchor(view, target)?;
+        if request.creation.edit.incarnations.get(target) != Some(&anchor.created_ms) {
+            return Err(ReviewDenied::fix("The split anchor changed; review again"));
+        }
+        request.split_anchor = Some(anchor);
+    } else {
+        request.split_anchor = None;
     }
-    super::rpc::validate_creation(&request.creation, &document).map_err(ReviewDenied::fix)?;
-    Ok(Review(request))
+    // The reviewed placement is derived once, here, and carried through
+    // submit; a later live cwd never replaces it.
+    let placement =
+        super::session_launch::placement_of(&request, &document).map_err(ReviewDenied::fix)?;
+    super::session_launch::validate_placement(&request, &placement, &document)
+        .map_err(ReviewDenied::fix)?;
+    // The exact unresolved ids: the caller shows these and, only if the
+    // operator acknowledges each, submits with them in `acknowledged`.
+    let mut acknowledged: Vec<String> =
+        unresolved_on(&records, &request.target.core, &request.target.route)
+            .keys()
+            .map(|id| (*id).clone())
+            .collect();
+    acknowledged.sort();
+    Ok(Review {
+        request,
+        placement,
+        acknowledged,
+    })
 }
 
-/// Any earlier record on this core and route whose outcome is not known yet
-/// (`Intent` or `Created`). While an attempt is ambiguous nothing about it is
-/// safe to compare: a reopened draft generates a new request id, a new tab
-/// identity and a new workspace identity, and a different placement name is
-/// not evidence that the earlier launch never happened. So the block is
-/// route-wide and is lifted only by reconciling that attempt. A settled
-/// record or a placed one is a completed session and never blocks.
-pub(super) fn open_attempt(record: &Recoverable, identity: &Recoverable) -> bool {
-    matches!(record.stage, Stage::Intent | Stage::Created)
-        && record.core == identity.core
-        && record.route == identity.route
+/// A collision-resistant opaque request id from the OS.
+pub fn fresh_request_id() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The one live terminal already carrying this request's workflow label. Two
@@ -491,23 +590,4 @@ fn live_for(view: &View, request: &SessionRequest) -> Option<SessionFacts> {
         created_ms: terminal.created_ms,
         pid: terminal.pid,
     })
-}
-
-/// The ledger record a submit starts from, carrying the reviewed context so a
-/// blind identical re-create is refused before and inside the write.
-pub(super) fn record_for(request: &SessionRequest) -> Recoverable {
-    Recoverable {
-        core: request.target.core.clone(),
-        route: request.target.route.clone(),
-        request: request.request.clone(),
-        stage: Stage::Intent,
-        address: None,
-        created_ms: None,
-        pid: None,
-        note: String::new(),
-        cwd: request.cwd.clone(),
-        argv: request.application.argv(),
-        epoch: String::new(),
-        extra: BTreeMap::new(),
-    }
 }

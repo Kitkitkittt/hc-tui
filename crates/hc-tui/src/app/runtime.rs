@@ -3,6 +3,32 @@ use super::wake::{self, WakeKind};
 use super::*;
 
 impl App {
+    /// The ready-view gate: a publish that already landed but whose
+    /// `changed_since` arm has not won yet must reach `on_view` before
+    /// this turn acts on the wire. The select is biased to input, so a
+    /// key, paste, resize or retry queued under an older generation
+    /// would otherwise be routed — or a size claimed — under the
+    /// previous publish's fence: `install_fence` has not revoked the
+    /// ownership wire yet, and the queued input would flush onto it.
+    /// Compare against the last applied version. An unchanged publish is
+    /// a locked counter read; a newer one is applied once, without waiting
+    /// or draining publishes ahead of the selected event.
+    fn reconcile_ready_view(&mut self) -> bool {
+        if self.watcher.version() <= self.seen {
+            return false;
+        }
+        self.on_view();
+        // This turn's frame, if it drew one, predated the publish; the
+        // turn's own `maybe_draw` is where a view change paints.
+        self.sched.mark_dirty(Instant::now());
+        true
+    }
+
+    pub(super) fn dispatch_input(&mut self, ev: UiEvent) {
+        self.reconcile_ready_view();
+        self.on_input(ev, self.area.0);
+    }
+
     /// Draw once the scheduler permits. Backend errors propagate so the
     /// caller's RAII restores the terminal instead of silently
     /// continuing a broken frame loop.
@@ -18,28 +44,12 @@ impl App {
         // inner rect — no clipped last column, row or cursor.
         let size = term.size()?;
         self.area = (size.width, size.height);
-        let layout = self.shell.layout_config().layout(
-            size.width,
-            size.height,
-            self.shell_state.sidebar_collapsed,
-            pane_geometry::focused_tab_count(self),
-            self.sidebar_width,
-        );
+        let layout = pane_geometry::shell_layout(self, size.width, size.height);
         let infos = pane_geometry::pane_infos(self, layout.pane_surface);
         // Zoom covers the rest of the focused tab: the reference resizes
         // only the zoomed pane, so each covered pane's lease stays alive
         // at its last allocation instead of dropping to headless size.
-        let zoomed = self
-            .projection
-            .snapshot
-            .focused_tab_id
-            .as_deref()
-            .is_some_and(|tab| {
-                self.shell_state
-                    .zoom
-                    .as_ref()
-                    .is_some_and(|zoom| zoom.tab == tab)
-            });
+        let zoomed = self.effective_zoom().is_some();
         let covered = self
             .projection
             .snapshot
@@ -96,6 +106,16 @@ impl App {
                 continue;
             }
             if !self.size_leases.contains_key(&info.id) {
+                // A managed terminal never holds size: the attach cannot
+                // prove the expected incarnation, so the lease would resize
+                // a possible replacement. No lease is opened for it.
+                if self
+                    .fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.verdict(&info.id).managed())
+                {
+                    continue;
+                }
                 let mut lease = self.new_pane();
                 lease.allocated(inner.width.max(1), inner.height.max(1));
                 lease.want(Some(Spec {
@@ -230,7 +250,7 @@ impl App {
                 biased;
                 ev = events.recv() => match ev {
                     Some(ev) => {
-                        self.on_input(ev, self.area.0);
+                        self.dispatch_input(ev);
                         dirty = true;
                         kind = WakeKind::Input;
                     }
@@ -238,17 +258,23 @@ impl App {
                 },
                 reply = replies.recv(), if replies_open => match reply {
                     Some(first) => {
+                        dirty |= self.reconcile_ready_view();
                         let batch = wake::drain_replies(replies, first, &mut replies_open);
                         dirty |= self.on_host_replies(batch);
                         kind = WakeKind::Replies;
                     }
                     None => replies_open = false,
                 },
+                // Resolves on any publish newer than the last one
+                // reconciled; the gate then applies it, so this arm and
+                // the input-biased arms above share one reconciliation.
                 _ = self.watcher.changed_since(self.seen) => {
-                    self.on_view();
-                    kind = WakeKind::View;
+                    if self.reconcile_ready_view() {
+                        kind = WakeKind::View;
+                    }
                 },
                 result = Self::operation_result(&mut self.operations) => {
+                    self.reconcile_ready_view();
                     self.on_operation(result);
                     kind = WakeKind::View;
                 },
@@ -293,6 +319,7 @@ impl App {
                 },
                 ev = self.pane_rx.recv(), if pane_open => match ev {
                     Some(first) => {
+                        dirty |= self.reconcile_ready_view();
                         dirty |= self.drain_pane_events(first, wake, events, &mut pane_open);
                         kind = WakeKind::Pane;
                     }
@@ -300,6 +327,7 @@ impl App {
                 },
                 done = self.image_read_done_rx.recv(), if image_read_done_open => match done {
                     Some(first) => {
+                        self.reconcile_ready_view();
                         self.on_image_read_done(first);
                         while let Ok(done) = self.image_read_done_rx.try_recv() {
                             self.on_image_read_done(done);
@@ -315,9 +343,11 @@ impl App {
                         None => std::future::pending::<()>().await,
                     }
                 }, if wake.is_some() => {
+                    dirty |= self.reconcile_ready_view();
                     let now = Instant::now();
                     dirty |= self.pane_retry(now);
                     dirty |= self.expire_image_read(now);
+                    self.expire_pending_zoom(now);
                     dirty |= self.install_tick(now);
                     kind = WakeKind::Deadline;
                 }
@@ -328,6 +358,12 @@ impl App {
             if matches!(kind, WakeKind::None) {
                 continue;
             }
+            // Shared post-select pane work — the due retry, the keyboard
+            // and pixel modes, and the size claims `maybe_draw` makes for
+            // every lease — is wire-affecting too, so a publish that
+            // landed during this turn is applied before any of it. A gate
+            // that already ran this turn is a no-op (`seen` moved).
+            dirty |= self.reconcile_ready_view();
             self.housekeeping(kind, wake, dirty);
             self.maybe_draw(term, Instant::now())?;
             self.post_draw_sync(kind, &mut need_pane_sync);

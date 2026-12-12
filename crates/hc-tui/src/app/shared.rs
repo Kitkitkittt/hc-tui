@@ -83,7 +83,12 @@ impl App {
     }
 
     pub(super) fn accept_layout_write(&mut self, written: crate::operations::Written) {
-        if self.view.core.as_ref().is_none_or(|core| core.id != written.core) {
+        if self
+            .view
+            .core
+            .as_ref()
+            .is_none_or(|core| core.id != written.core)
+        {
             return;
         }
         let current = self.view.documents.get(&key()).map_or(0, |doc| doc.version);
@@ -96,15 +101,25 @@ impl App {
             self.layout_confirmed = Some((written.core, Arc::clone(&stored)));
             self.view.documents_mut().insert(key(), stored);
         }
-        if let Some(terminal) = written.created {
-            self.set_layout_zoom(terminal.clone());
-            let observed = self.view.inventory.get(&terminal);
+        if let Some(created) = written.created {
+            self.zoom_command_receipt(&created);
+            let observed = self
+                .view
+                .inventory
+                .get(&created.terminal)
+                .is_some_and(|t| t.created_ms == created.created_ms);
             self.command_overlay = Some(popup::CommandOverlay {
-                terminal,
-                created_ms: observed.map(|t| t.created_ms),
-                seen: observed.is_some(),
+                terminal: created.terminal,
+                created_ms: created.created_ms,
+                seen: observed,
             });
         }
+        // The layout just landed: re-derive the fence before any pane may
+        // attach or size against the new structure. The pins retained here
+        // are the previous publish's, so a just-placed managed shell is
+        // still gated even though no inventory publish names it yet.
+        self.install_fence();
+        self.refresh_session_manager();
     }
 
     pub(super) fn retain_confirmed_layout(&mut self) {
@@ -183,20 +198,41 @@ impl App {
         })
     }
 
+    /// The machine that owns the active endpoint's drawn snapshot: the editor
+    /// only ever reads and writes keys the active endpoint publishes, so this
+    /// machine — never a first match across every endpoint — keys them.
+    fn active_machine(&self) -> Option<String> {
+        match &self.projection.active_endpoint_id {
+            crate::chrome::snapshot::ClientEndpointId::Remote(name) => Some(name.clone()),
+            crate::chrome::snapshot::ClientEndpointId::Local => None,
+        }
+    }
+
     /// A layout edit on an explicit tab of an explicit workspace — the
     /// context-menu path, which may act without focusing the target first.
-    /// Only the active endpoint publishes layout roots, so edits on remote
-    /// workspaces degrade to a no-op rather than guessing machine keys.
+    /// Tab and workspace keys both come from the active endpoint: it alone
+    /// publishes the drawn snapshot and its layout roots, so a same-named
+    /// workspace on another endpoint can never steal the key. An explicit
+    /// tab that does not belong to the workspace is rejected rather than
+    /// written under a key the endpoint never reads.
     pub(super) fn layout_edit_on(
         &self,
         workspace_id: &str,
         tab_id: &str,
         change: Change,
     ) -> Option<Edit> {
-        let machine = self.workspace_machine(workspace_id);
+        let workspace = self
+            .projection
+            .snapshot
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == tab_id && t.workspace_id == workspace_id)?
+            .workspace_id
+            .clone();
+        let machine = self.active_machine();
         Some(Edit {
             tab: crate::project::layout_key(machine.as_deref(), tab_id),
-            space: crate::project::layout_key(machine.as_deref(), workspace_id),
+            space: crate::project::layout_key(machine.as_deref(), &workspace),
             fallback: self.projection.layouts.get(tab_id)?.root.clone()?,
             incarnations: self.incarnations(),
             change,

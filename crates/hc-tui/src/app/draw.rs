@@ -19,7 +19,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use super::pane::Paint;
 pub(crate) use super::pane_geometry::pane_inner;
-use super::pane_geometry::{focused_tab_count, inner_for, pane_infos, split_borders};
+use super::pane_geometry::{self, inner_for, pane_infos, split_borders};
 use super::{App, Mode};
 
 #[path = "draw_overlays.rs"]
@@ -57,17 +57,16 @@ pub(crate) struct CursorWish {
 pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
     let area = frame.area();
     let buf = frame.buffer_mut();
+    let collapsed = pane_geometry::effective_sidebar_collapsed(app);
+    let layout = pane_geometry::shell_layout(app, area.width, area.height);
+    let pane_infos = pane_infos(app, layout.pane_surface);
     // Source acknowledges a current visible surface during composition, so an
     // already viewed completion does not flash Done before its Idle frame.
-    let painted = app
-        .visible_panes()
-        .into_iter()
+    let painted = pane_infos
+        .iter()
+        .map(|info| &info.id)
         .filter(|id| app.displayed_pane(id).is_some_and(|p| p.has_fresh_paint()))
-        .collect::<Vec<_>>();
-    // The open worker popup is a view of its worker: `displayed_pane` never
-    // returns `popup.pane`, so it is acknowledged here.
-    let painted = painted
-        .into_iter()
+        .cloned()
         .chain(app.viewed_worker_popup())
         .collect::<Vec<_>>();
     for pane_id in painted {
@@ -78,14 +77,6 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
             &app.waiting,
         );
     }
-    let collapsed = app.shell_state.sidebar_collapsed;
-    let layout = app.shell.layout_config().layout(
-        area.width,
-        area.height,
-        collapsed,
-        focused_tab_count(app),
-        app.sidebar_width,
-    );
     let update_latest = app.update_ready_version().map(str::to_owned);
     let restart_ready = app.restart_ready.clone();
     let update_badge =
@@ -124,10 +115,13 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
         state,
     );
 
-    let pane_infos = pane_infos(app, layout.pane_surface);
     // Resolved before the cache borrow: the border/title lookups read
     // `app` while `border_cache` mutably borrows `shell_state`.
-    let pane_splits = split_borders(app, layout.pane_surface);
+    let pane_splits = if pane_infos.len() > 1 {
+        split_borders(app, layout.pane_surface)
+    } else {
+        Vec::new()
+    };
     let border_titles = pane_infos
         .iter()
         .map(|info| super::pane_geometry::border_label(app, &info.id))
@@ -151,10 +145,14 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
     // borders have no canonical split to resize, so they stay locked rather
     // than being mapped onto a seam the operator cannot see.
     if app.shell.mouse_capture
+        && pane_infos.len() > 1
         && let Some(tab) = app.projection.snapshot.focused_tab_id.as_ref()
-        && !app.shell_state.zoom.as_ref().is_some_and(|zoom| &zoom.tab == tab)
+        && app.effective_zoom().is_none()
         && let Some(root) = app.projection.layouts.get(tab).and_then(|t| {
-            t.presentation.is_none().then_some(t.root.as_ref()).flatten()
+            t.presentation
+                .is_none()
+                .then_some(t.root.as_ref())
+                .flatten()
         })
     {
         let frames = pane_infos.iter().map(|p| p.rect).collect::<Vec<_>>();
@@ -192,7 +190,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, _now: Instant) {
         || app.navigator.is_some()
         || app.settings.is_some()
         || app.mode == Mode::Copy
-        || (app.mode == Mode::Navigate && app.area.0 <= app.shell.mobile_width_threshold);
+        || (app.mode == Mode::Navigate && pane_geometry::mobile_frame(app, area.width));
     let scrollbars = app.shell.pane_scrollbars;
     // The reference rebuilds the whole frame as ratatui cells whenever a
     // selection/search highlight or the copy-mode cursor paints

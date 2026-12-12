@@ -1,9 +1,13 @@
 //! Session-manager selection and the local consent boundary for shell creation.
+//!
+//! The backend [`review`](crate::operations::session::review) is taken once, when the form becomes the
+//! review card (`review_session`). The card stores that exact typed review,
+//! its target, anchor and placement, its request id and every unresolved id
+//! it must show. `submit_session` revalidates those facts, then submits the
+//! stored review unchanged: it never regenerates one and never widens the
+//! consent it recorded. A watch/Core change reopens the form.
 use crate::chrome::{navigator::NavigatorTarget, snapshot::ClientEndpointId};
-use crate::operations::session::{
-    self, Application, ReviewDenied, Route, SessionRequest, SessionResult, SessionStatus,
-    SessionTarget,
-};
+use crate::operations::session::{SessionResult, SessionStatus};
 
 use super::{
     App,
@@ -23,11 +27,14 @@ pub(super) struct SessionInspect {
 impl App {
     pub(super) fn select_managed_session(&mut self, target: NavigatorTarget) {
         match target {
+            // One owner for attempt actions: the manager's offer/card
+            // contract, never a direct settle from this old arm.
+            NavigatorTarget::RecoverSession { .. } => self.select_managed_attempt(target),
             NavigatorTarget::NewSession => self.open_session_creation(),
-            NavigatorTarget::RecoverSession { core, request } => {
-                self.reconcile_managed_session(&core, &request);
-            }
-            NavigatorTarget::Pane { endpoint_id, pane_id } => {
+            NavigatorTarget::Pane {
+                endpoint_id,
+                pane_id,
+            } => {
                 let Some(inspect) = self.session_identity(&endpoint_id, &pane_id) else {
                     self.show_notice(
                         "Session unavailable",
@@ -47,7 +54,11 @@ impl App {
         }
     }
 
-    fn session_identity(&self, endpoint: &ClientEndpointId, address: &str) -> Option<SessionInspect> {
+    fn session_identity(
+        &self,
+        endpoint: &ClientEndpointId,
+        address: &str,
+    ) -> Option<SessionInspect> {
         let target = self.connected_core_target(endpoint)?;
         let machine = address.split_once('/').map(|(machine, _)| machine);
         if target.machine() != machine {
@@ -70,7 +81,11 @@ impl App {
         let terminal = attach.terminal();
         (self.focused.as_deref() == Some(address)
             && self.pane.target() == Some(address)
-            && self.view.core.as_ref().is_some_and(|core| core.id == attach.hello().core.id)
+            && self
+                .view
+                .core
+                .as_ref()
+                .is_some_and(|core| core.id == attach.hello().core.id)
             && terminal.address == address
             && terminal.created_ms == created_ms
             && terminal.pid == Some(pid))
@@ -84,16 +99,21 @@ impl App {
         if inspect.active_route.is_none()
             || self.active_session_route(&inspect.address, inspect.created_ms, inspect.pid)
                 != inspect.active_route
-            || self.connected_core_target(&inspect.target.endpoint).as_ref()
+            || self
+                .connected_core_target(&inspect.target.endpoint)
+                .as_ref()
                 != Some(&inspect.target)
         {
             return false;
         }
-        self.view.inventory.get(&inspect.address).is_some_and(|terminal| {
-            terminal.state == "live"
-                && terminal.created_ms == inspect.created_ms
-                && terminal.pid == Some(inspect.pid)
-        })
+        self.view
+            .inventory
+            .get(&inspect.address)
+            .is_some_and(|terminal| {
+                terminal.state == "live"
+                    && terminal.created_ms == inspect.created_ms
+                    && terminal.pid == Some(inspect.pid)
+            })
     }
 
     pub(super) fn resume_managed_session(&mut self, inspect: SessionInspect) {
@@ -106,29 +126,13 @@ impl App {
         }
     }
 
-    fn reconcile_managed_session(&mut self, core: &str, request: &str) {
-        match session::recoverable(&self.view) {
-            Ok(entries) => {
-                if let Some(identity) = entries
-                    .into_iter()
-                    .find(|entry| entry.core() == core && entry.request() == request)
-                {
-                    self.navigator = None;
-                    self.submit_action(session::settle(identity));
-                } else {
-                    self.open_session_manager();
-                    self.show_notice("Attempt unavailable", "The original attempt is not in this view");
-                }
-            }
-            Err(_) => {
-                self.open_session_manager();
-                self.show_notice("Attempts unavailable", "The stored attempt ledger could not be read");
-            }
-        }
-    }
-
     pub(super) fn on_session_result(&mut self, result: SessionResult) {
-        if self.view.core.as_ref().is_none_or(|core| core.id != result.identity.core()) {
+        if self
+            .view
+            .core
+            .as_ref()
+            .is_none_or(|core| core.id != result.identity.core())
+        {
             return;
         }
         if let Some(written) = result.written {
@@ -141,15 +145,21 @@ impl App {
             }
             SessionStatus::Unplaced(facts) => self.show_notice(
                 "Session exists; placement unconfirmed",
-                &format!("{} · Check existing attempt in Sessions", clean(&facts.address)),
+                &format!(
+                    "{} · Inspect the stored attempt in Sessions",
+                    clean(&facts.address)
+                ),
             ),
             SessionStatus::Pending => self.show_notice(
                 "Session disposition pending",
-                "Use Check existing attempt in Sessions; do not create a replacement",
+                "Inspect the stored attempt in Sessions; do not create a replacement",
             ),
             SessionStatus::Unknown(reason) => self.show_notice(
                 "Session disposition unknown",
-                &format!("{} · Check existing attempt in Sessions", clean(&reason)),
+                &format!(
+                    "{} · Inspect the stored attempt in Sessions",
+                    clean(&reason)
+                ),
             ),
             SessionStatus::Denied(reason) => self.show_notice("Session denied", &clean(&reason)),
             SessionStatus::Failed(reason) => self.show_notice("Session failed", &clean(&reason)),
@@ -177,52 +187,19 @@ impl App {
         self.open_dialog(Target::WorkspaceTools, body);
     }
 
+    /// Final `y` on the review card submits the stored review unchanged. A
+    /// changed target, anchor, watch generation or unresolved set reopens
+    /// the form instead of regenerating the review, and the reservation CAS
+    /// still compares the exact id set this card showed.
     pub(super) fn submit_session(&mut self, review: SessionReview) {
-        let unchanged = self.connected_core_target(&review.target.endpoint).as_ref()
-            == Some(&review.target)
-            && review.anchor.as_ref().is_none_or(|anchor| anchor.matches(self));
-        if !unchanged {
+        if !review.still_reviewed(self) {
             self.open_session_manager();
             self.show_notice(
                 "Session creation unavailable",
-                "Target or placement changed; review again",
+                "Target, placement or attempts changed; review again",
             );
             return;
         }
-        let route = match review.target.endpoint {
-            ClientEndpointId::Local => Route::Local,
-            ClientEndpointId::Remote(_) => Route::Machine(review.target.core_id),
-        };
-        let request = SessionRequest {
-            request: review.request,
-            target: SessionTarget {
-                core: review.target.broker_id,
-                route,
-            },
-            application: Application::Shell,
-            cwd: review.creation.params.cwd.clone().unwrap_or_default(),
-            creation: review.creation,
-        };
-        match session::review(&self.view, request) {
-            Ok(review) => self.submit_action(review.submit()),
-            Err(ReviewDenied::Fix(fields)) => {
-                let reason = fields
-                    .into_iter()
-                    .map(|(field, reason)| format!("{field}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                self.show_notice("Review required", &reason);
-            }
-            Err(ReviewDenied::Blocked(reason)) => {
-                self.show_notice("Session creation denied", &reason);
-            }
-            Err(ReviewDenied::Existing(facts)) => self.show_notice(
-                "Session already exists",
-                &format!(
-                    "Inspect {} in Sessions; no shell was started",
-                    crate::sidebar::text::clean(&facts.address)
-                ),
-            ),
-        }
+        self.submit_action(review.into_submit());
     }
 }

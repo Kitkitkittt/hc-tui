@@ -31,12 +31,21 @@ pub(super) async fn hello_with(core: &mut FakeCore, methods: &[&str], features: 
     core.answer_hello(true, methods, features).await;
 }
 
+/// The reviewed split anchor the session wire fixtures use: `t1` as the
+/// local watcher last saw it.
+pub(super) const SPLIT_ANCHOR: (&str, u64) = ("t1", 700);
+
+/// The exact reviewed incarnation of [`SPLIT_ANCHOR`]'s target.
+pub(super) const SPLIT_ANCHOR_PID: u32 = 100;
+
 pub(super) fn edit(change: Change) -> Edit {
     Edit {
         tab: "0:/space:4:work/tab:3:tab".into(),
         space: "0:/space:4:work".into(),
-        fallback: Tree::pane("t1"),
-        incarnations: BTreeMap::new(),
+        fallback: Tree::pane(SPLIT_ANCHOR.0),
+        // The shared split fixture carries its target's reviewed incarnation,
+        // so a session built from it satisfies the dispatch anchor gate.
+        incarnations: BTreeMap::from([(SPLIT_ANCHOR.0.to_owned(), SPLIT_ANCHOR.1)]),
         change,
     }
 }
@@ -118,7 +127,7 @@ async fn ambiguous_write_dies_without_reconnect_or_replay() {
         .unwrap()
         .err()
         .unwrap();
-    assert!(error.contains("not replayed"));
+    assert!(error.contains("the write may have landed"), "{error}");
     server.await.unwrap();
 }
 
@@ -423,6 +432,69 @@ async fn an_image_upload_falls_back_to_one_put_without_the_capability() {
     server.await.unwrap();
 }
 
+/// The write boundary's own fence: `terminal.get` is the authority for
+/// the incarnation check, and its record carries the managed-shell label
+/// even when this watcher's publish never proved it. Such a target is
+/// refused before `terminal.put` and before `terminal.put_begin` — the
+/// whole and the pieces path both, with every capability advertised.
+#[tokio::test]
+async fn an_image_upload_to_a_managed_terminal_writes_nothing() {
+    for pieces in [false, true] {
+        let (mut store, core) = store();
+        let server = tokio::spawn(async move {
+            let mut core = core;
+            hello_with(
+                &mut core,
+                &[
+                    "terminal.get",
+                    "terminal.put",
+                    "terminal.put_begin",
+                    "terminal.put_chunk",
+                    "terminal.put_finish",
+                    "terminal.put_abort",
+                ],
+                &[hc_proto::hello::feature::PUT_CHUNKS],
+            )
+            .await;
+            let get = next(&mut core, "terminal.get").await;
+            assert_eq!(get["params"]["terminal"], "t7");
+            let mut managed = testcore::minimal_terminal();
+            managed["labels"] = json!({
+                crate::operations::session::WORKFLOW_LABEL: "request-1",
+            });
+            core.reply(&get["id"], managed).await;
+            // Nothing may follow the check: a frame here is a put call.
+            let extra = core.try_read_frame().await;
+            (core, extra)
+        });
+        store
+            .submit(request(Action::PutImage {
+                terminal: "t7".into(),
+                created_ms: 1_700_000_000_000,
+                name: "clipboard-1.png".into(),
+                bytes: vec![0x41u8; 64],
+                pieces,
+            }))
+            .unwrap();
+        let result = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Err(refused) = result else {
+            panic!("a managed terminal must refuse the upload");
+        };
+        assert!(
+            refused.contains("managed shell"),
+            "pieces={pieces}: {refused}"
+        );
+        let (_, extra) = server.await.unwrap();
+        assert!(
+            extra.is_none(),
+            "pieces={pieces}: neither put nor put_begin reached the core"
+        );
+    }
+}
+
 #[test]
 fn send_failures_are_refusals_never_successes() {
     use hc_proto::client::CallError;
@@ -505,7 +577,9 @@ fn primitive_edits_preserve_concurrent_splits_and_opaque_metadata() {
     edit(Change::Focus("t1".into()))
         .apply(&mut document)
         .unwrap();
-    assert_eq!(document.tabs[&key].zoomed.as_deref(), Some("t1"));
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.tabs[&key].focused.as_deref(), Some("t1"));
+    assert_eq!(document.tabs[&key].zoomed.as_deref(), Some("t2"));
     edit::hide(&mut document, "t1", 1);
     assert!(
         !document.tabs[&key]
@@ -516,4 +590,118 @@ fn primitive_edits_preserve_concurrent_splits_and_opaque_metadata() {
             .contains(&"t1".into())
     );
     assert_eq!(document.extra["future"], json!([1, 2, 3]));
+}
+
+#[test]
+fn saving_a_profile_on_an_inventory_only_tab_touches_only_the_preference() {
+    // The workspace exists in the inventory but its tab has no stored layout
+    // yet: the profile is the only thing the operator asked to change.
+    let mut document = Document::default();
+    document.focus = Some("t1".into());
+    document
+        .active
+        .insert("0:/space:4:work".into(), "tab".into());
+    let before = document.clone();
+    edit(Change::Profile(crate::layout::LayoutProfile::Grid))
+        .apply(&mut document)
+        .unwrap();
+    assert_eq!(
+        document.profiles.get("0:/space:4:work"),
+        Some(&crate::layout::LayoutProfile::Grid)
+    );
+    assert!(document.tabs.is_empty(), "no tab is invented");
+    assert!(document.order.is_empty(), "no order is invented");
+    assert_eq!(document.focus, before.focus, "focus is untouched");
+    assert_eq!(
+        document.active, before.active,
+        "the active tab is untouched"
+    );
+
+    // Classic removes the preference and still touches nothing else.
+    edit(Change::Profile(crate::layout::LayoutProfile::Classic))
+        .apply(&mut document)
+        .unwrap();
+    assert!(document.profiles.is_empty());
+    assert_eq!(document.focus, before.focus);
+    assert_eq!(document.active, before.active);
+    assert!(document.tabs.is_empty());
+}
+
+#[test]
+fn explicit_focus_advances_the_revision_in_the_same_write_even_for_the_same_pane() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t1".into()));
+    focus.fallback = split.clone();
+    focus.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 1);
+
+    // Focusing the pane already stored is still an explicit publication: a
+    // second client that switched to t2 must be pulled back to t1, so the
+    // revision moves even though the address does not.
+    focus.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 2);
+
+    // A tree-only write (a swap) touches neither field.
+    let mut swap = edit(Change::Swap {
+        first: "t1".into(),
+        second: "t2".into(),
+    });
+    swap.fallback = split;
+    swap.apply(&mut document).unwrap();
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(
+        document.focus_revision, 2,
+        "unrelated layout writes never advance focus"
+    );
+}
+
+#[test]
+fn a_profile_write_leaves_focus_and_its_revision_untouched() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t2".into()));
+    focus.fallback = split;
+    focus.apply(&mut document).unwrap();
+    let seen = (document.focus.clone(), document.focus_revision);
+    edit(Change::Profile(crate::layout::LayoutProfile::Grid))
+        .apply(&mut document)
+        .unwrap();
+    assert_eq!(document.profiles.len(), 1, "the preference landed");
+    assert_eq!(
+        (document.focus.clone(), document.focus_revision),
+        seen,
+        "a preference-only write neither advances nor replays focus"
+    );
+}
+
+#[test]
+fn close_publishes_the_fallback_focus_and_moves_the_revision() {
+    let mut document = Document::default();
+    let split = Tree::split(Tree::pane("t1"), Tree::pane("t2"), true, 0.5);
+    let mut focus = edit(Change::Focus("t2".into()));
+    focus.fallback = split;
+    focus.apply(&mut document).unwrap();
+    assert_eq!(
+        (document.focus.as_deref(), document.focus_revision),
+        (Some("t2"), 1)
+    );
+
+    // Closing the focused pane keeps focus in the surviving one, in the same
+    // CAS write, and moves the revision so another client stops following the
+    // pane that left.
+    edit::hide(&mut document, "t2", 1);
+    assert_eq!(document.focus.as_deref(), Some("t1"));
+    assert_eq!(document.focus_revision, 2);
+
+    // Closing a pane that is not the published focus leaves the pair alone.
+    let seen = (document.focus.clone(), document.focus_revision);
+    edit::hide(&mut document, "t9", 1);
+    assert_eq!(
+        (document.focus.clone(), document.focus_revision),
+        seen,
+        "an unrelated close never moves the published focus"
+    );
 }

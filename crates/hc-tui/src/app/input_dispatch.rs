@@ -16,6 +16,7 @@ impl App {
             return;
         }
         let before = self.focused.clone();
+        self.shell_state.zoom.local_focus_changed = false;
         match ev {
             UiEvent::Resize { cols, rows } => {
                 self.area = (cols, rows);
@@ -113,7 +114,9 @@ impl App {
         self.resume_mobile_switcher_if_ready();
         if self.focused != before && self.mode != Mode::Navigate {
             self.previous_pane = before;
-            self.persist_focus();
+            if !self.shell_state.zoom.local_focus_changed {
+                self.persist_focus();
+            }
         }
     }
 

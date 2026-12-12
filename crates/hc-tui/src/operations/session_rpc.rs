@@ -1,37 +1,19 @@
-//! The session launch and reconcile path. One `terminal.run` per request;
-//! a lost reply, a lost layout acknowledgement or a fresh store settles the
-//! record from the core's own records, never by launching again.
-use super::session::{
-    Application, Recoverable, SessionFacts, SessionRequest, SessionResult, SessionStatus, Stage,
-    WORKFLOW_LABEL, ledger, record_for, resolve_on, set_ledger,
-};
-use super::{Change, Outcome, Written, rpc};
+//! Shared session RPC helpers: exact-record reads, label scans, the CAS
+//! ledger notes, the fenced placement, and the authoritative view of the
+//! owned document. The submit path lives in `session_run`; reconcile in
+//! `session_settle`; existing-terminal placement in `session_place`.
+use super::session::{Recoverable, SessionFacts, SessionRequest, SessionResult, SessionStatus};
+use super::session_ledger::{Stage, WORKFLOW_LABEL, ledger};
+use super::{Outcome, Written};
 use hc_proto::{
-    client::{CallError, Client},
+    client::Client,
     doc::DocGetParams,
     terminal::{ListParams, Terminal, TerminalParams},
 };
 use std::collections::BTreeMap;
 
-/// A refusal the core answered before spawning anything.
-fn refusal(error: &CallError) -> Option<String> {
-    let reason = match error {
-        CallError::Rpc(error) if error.is_kind("name_taken") => "a live terminal uses that name",
-        CallError::Rpc(error) if error.is_kind("spawn_failed") => {
-            "the core could not start the program"
-        }
-        CallError::Rpc(error) if error.is_kind("invalid_template") => {
-            "the core lacks that template"
-        }
-        CallError::Rpc(error) if error.is_kind("machine_unknown") => "the machine is not connected",
-        CallError::Rpc(error) if error.is_kind("config") => "the core refused the configuration",
-        CallError::Unsupported { reason, .. } => return Some(reason.clone()),
-        _ => return None,
-    };
-    Some(reason.to_owned())
-}
-
-fn facts(record: &Terminal, request: &SessionRequest) -> SessionFacts {
+/// The exact identity of a terminal record under `request`.
+pub(super) fn facts(record: &Terminal, request: &SessionRequest) -> SessionFacts {
     SessionFacts {
         core: request.target.core.clone(),
         route: request.target.route.clone(),
@@ -45,7 +27,7 @@ fn facts(record: &Terminal, request: &SessionRequest) -> SessionFacts {
 /// The origin process epoch a terminal's own record reports. Empty when the
 /// core attaches no authority record yet; a stored epoch that no longer
 /// matches means the core restarted since the record was written.
-fn epoch_of(record: &Terminal) -> String {
+pub(super) fn epoch_of(record: &Terminal) -> String {
     record
         .activity
         .as_ref()
@@ -54,7 +36,7 @@ fn epoch_of(record: &Terminal) -> String {
 }
 
 /// `terminal.get`, or `None` once the record is gone.
-async fn read(client: &Client, address: &str) -> Option<Terminal> {
+pub(super) async fn read(client: &Client, address: &str) -> Option<Terminal> {
     client
         .terminal_get(TerminalParams {
             terminal: address.to_owned(),
@@ -64,14 +46,27 @@ async fn read(client: &Client, address: &str) -> Option<Terminal> {
         .ok()
 }
 
-/// An exact, live local record for `request`: the label value is this
-/// request, it runs now with an exact screen, and (when `facts` are known)
-/// its incarnation — `created_ms` and pid — is unchanged.
-fn exact(record: &Terminal, request: &str, facts: Option<&SessionFacts>) -> bool {
-    record.labels.get(WORKFLOW_LABEL) == Some(&request.to_owned())
-        && !record.address.contains('/')
-        && record.state == "live"
-        && record.screen == "exact"
+/// What one label scan established. Absence is only ever an answered
+/// authoritative `terminal.list`: every failed or ambiguous read is
+/// [`Observed::Unresolved`] and never becomes permission to launch beside.
+pub(super) enum Observed {
+    /// No record carries this request's label. The attempt is absent, so
+    /// nothing was launched for it.
+    Absent,
+    /// The one label-carrying record that also proves this identity.
+    Exact(Box<Terminal>),
+    /// One or more label matches that prove no identity, or a failed read:
+    /// an attempt cannot be ruled out and is never launched beside.
+    Unresolved(String),
+}
+
+/// An exact match requires the full identity: this request's label, a local
+/// address, a running program with a real pid and `created_ms`, an exact
+/// screen, and — when `facts` are known — the same address, `created_ms` and
+/// pid. A missing discriminator is never a wildcard.
+pub(super) fn exact(record: &Terminal, request: &str, facts: Option<&SessionFacts>) -> bool {
+    minted(record)
+        && record.labels.get(WORKFLOW_LABEL) == Some(&request.to_owned())
         && facts.is_none_or(|facts| {
             facts.address == record.address
                 && facts.created_ms == record.created_ms
@@ -79,32 +74,14 @@ fn exact(record: &Terminal, request: &str, facts: Option<&SessionFacts>) -> bool
         })
 }
 
-/// The one record carrying this request's label, confirmed by `terminal.get`
-/// under the same address and incarnation. None, two candidates, an inexact
-/// screen or a mismatch is `None` — never a guess.
-async fn scan(client: &Client, request: &str, facts: Option<&SessionFacts>) -> Option<Terminal> {
-    let listed = client
-        .terminal_list(ListParams {
-            all: true,
-            labels: BTreeMap::from([(WORKFLOW_LABEL.to_owned(), request.to_owned())]),
-        })
-        .await
-        .ok()?;
-    let mut candidates = listed
-        .terminals
-        .into_iter()
-        .filter(|record| exact(record, request, facts));
-    let candidate = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
-    let confirmed = read(client, &candidate.address).await?;
-    exact(
-        &confirmed,
-        request,
-        Some(&facts_from_terminal(&candidate, facts)),
-    )
-    .then_some(confirmed)
+/// The fields Core's contract requires of a live record before any client
+/// treats it as a terminal it may act on.
+fn minted(record: &Terminal) -> bool {
+    !record.address.contains('/')
+        && record.state == "live"
+        && record.screen == "exact"
+        && record.created_ms > 0
+        && record.pid.is_some_and(|pid| pid > 0)
 }
 
 /// The facts a listed candidate implies; a known identity keeps its values.
@@ -127,8 +104,61 @@ fn facts_from_terminal(record: &Terminal, known: Option<&SessionFacts>) -> Sessi
     )
 }
 
+/// The label scan, confirmed by `terminal.get` under the same address and
+/// incarnation. Cardinality is decided on every label-carrying record before
+/// liveness, screen or incarnation is examined: exactly one match may proceed
+/// to proof, and a second — finished, malformed or live — makes the whole
+/// observation unresolved. Only an answered list with no match is
+/// [`Observed::Absent`]; any failed list, failed get or absent discriminator
+/// is [`Observed::Unresolved`].
+pub(super) async fn scan(client: &Client, request: &str, facts: Option<&SessionFacts>) -> Observed {
+    let listed = match client
+        .terminal_list(ListParams {
+            all: true,
+            labels: BTreeMap::from([(WORKFLOW_LABEL.to_owned(), request.to_owned())]),
+        })
+        .await
+    {
+        Ok(listed) => listed,
+        Err(e) => return Observed::Unresolved(format!("terminal.list failed: {e}")),
+    };
+    let mut labelled = listed
+        .terminals
+        .iter()
+        .filter(|record| record.labels.get(WORKFLOW_LABEL) == Some(&request.to_owned()));
+    let Some(candidate) = labelled.next() else {
+        return Observed::Absent;
+    };
+    let matched = 1 + labelled.count();
+    if matched > 1 {
+        return Observed::Unresolved(format!(
+            "{matched} terminals carry this request's label; none proves this identity"
+        ));
+    }
+    if !minted(candidate) {
+        return Observed::Unresolved(
+            "the only label match does not prove a live identity".to_owned(),
+        );
+    }
+    let confirmed = match read(client, &candidate.address).await {
+        Some(confirmed) => confirmed,
+        None => {
+            return Observed::Unresolved("the matching record could not be read back".to_owned());
+        }
+    };
+    if exact(
+        &confirmed,
+        request,
+        Some(&facts_from_terminal(candidate, facts)),
+    ) {
+        Observed::Exact(Box::new(confirmed))
+    } else {
+        Observed::Unresolved("the read-back names another identity".to_owned())
+    }
+}
+
 /// The owned document, freshly read.
-async fn refresh(client: &Client) -> Result<crate::structure::Document, String> {
+pub(super) async fn refresh(client: &Client) -> Result<crate::structure::Document, String> {
     let current = client
         .doc_get(DocGetParams {
             name: "hc-tui".into(),
@@ -139,176 +169,161 @@ async fn refresh(client: &Client) -> Result<crate::structure::Document, String> 
     crate::structure::Document::decode(current.value)
 }
 
-/// Record an observed fact on the intent. A vanished intent or a failed write
-/// is reported but never turns a known launch into a generic failure: the
-/// caller's typed status stands, and reconcile can still find the terminal
-/// by its label.
-async fn mark(
+/// What a fresh document says about a placement whose reply was uncertain.
+pub(super) enum Landed {
+    /// This request is `Placed` with exactly this terminal, core and route:
+    /// the write landed.
+    Confirmed(Written, Recoverable),
+    /// This request is `Placed`, but its receipt names another identity.
+    Different(Recoverable),
+    /// No placement receipt was observed. The read does not fence a
+    /// pending compare-and-set, so it cannot prove the write failed.
+    Absent,
+    /// The document could not be read or decoded. This proves nothing and is
+    /// never reported as "not placed".
+    Unreadable(String),
+}
+
+/// The one committed-receipt identity test shared by the first read and the
+/// lost-acknowledgement read-back: the receipt proves exactly the observed
+/// terminal (address, `created_ms` and pid), its origin epoch matches the one
+/// retained for the attempt, and the row still names the originating core and
+/// route and the reviewed placement (receipt excluded).
+pub(super) fn same_receipt(
+    record: &Recoverable,
+    reviewed: Option<&super::session::Placement>,
+    facts: &SessionFacts,
+    epoch: &str,
+) -> bool {
+    if record.stage != Stage::Placed {
+        return false;
+    }
+    if record.core() != facts.core
+        || record.route() != &facts.route
+        || record.request() != facts.request
+    {
+        return false;
+    }
+    if record.address.as_deref() != Some(facts.address.as_str())
+        || record.created_ms != Some(facts.created_ms)
+        || record.pid != facts.pid
+    {
+        return false;
+    }
+    let Some(stored) = record.placement() else {
+        return false;
+    };
+    // The stored plan must still be the plan this caller reviewed: the same
+    // reviewed placement minus its committed receipt, never a destination
+    // rewritten under the same key.
+    if let Some(reviewed) = reviewed
+        && !same_plan(stored, reviewed)
+    {
+        return false;
+    }
+    let Some(receipt) = stored.receipt.as_ref() else {
+        return false;
+    };
+    // The retained epoch is binding: a nonempty receipt epoch must equal the
+    // epoch this attempt is fenced under, and a committed row that carries
+    // its own epoch must agree with it too. Neither may be silently blank.
+    if !record.epoch.is_empty() && record.epoch != epoch {
+        return false;
+    }
+    receipt.address == facts.address
+        && receipt.created_ms == facts.created_ms
+        && receipt.pid == facts.pid
+        && receipt.epoch == epoch
+}
+
+/// The placement a stored row carries, compared against the reviewed plan
+/// without its committed receipt.
+pub(super) fn same_plan(
+    stored: &super::session::Placement,
+    reviewed: &super::session::Placement,
+) -> bool {
+    stored.tab == reviewed.tab
+        && stored.space == reviewed.space
+        && stored.split == reviewed.split
+        && stored.new_tab == reviewed.new_tab
+}
+
+/// Read back the owned document once after an uncertain placement write.
+pub(super) async fn landed(
     client: &Client,
     key: &str,
-    stage: Stage,
-    facts: Option<&SessionFacts>,
-    epoch: Option<&str>,
-    note: &str,
-) -> Option<String> {
-    let key = key.to_owned();
-    let note = note.to_owned();
-    let epoch = epoch.unwrap_or_default().to_owned();
-    rpc::update(client, |document| {
-        let mut records = ledger(document)?;
-        let Some(entry) = records.get_mut(&key) else {
-            return Err("Session intent disappeared; reconcile it from the core".into());
-        };
-        // A `Placed` receipt is immutable: its address, incarnation, epoch
-        // and note are the confirmed layout identity, and a later note (or a
-        // concurrent reconcile) can never rewrite them.
-        if entry.stage == Stage::Placed {
-            return Ok(());
-        }
-        // Monotone: an observed stage only moves forward.
-        if stage > entry.stage {
-            entry.stage = stage;
-        }
-        if let Some(facts) = facts {
-            entry.address = Some(facts.address.clone());
-            entry.created_ms = Some(facts.created_ms);
-            entry.pid = facts.pid;
-        }
-        if !epoch.is_empty() {
-            entry.epoch = epoch;
-        }
-        if !note.is_empty() {
-            entry.note = note;
-        }
-        set_ledger(document, &records);
-        Ok(())
-    })
-    .await
-    .err()
-}
-
-/// Record the intent before any launch, refusing an already-recorded request
-/// and an open attempt with the same reviewed context inside the CAS closure,
-/// so two concurrent callers or clients cannot both launch.
-async fn intend(client: &Client, identity: &Recoverable) -> Result<(), String> {
-    let key = identity.request.clone();
-    rpc::update(client, |document| {
-        let mut records = ledger(document)?;
-        if records.contains_key(&key) {
-            return Err("This request was already submitted; reconcile it instead".into());
-        }
-        if let Some(open) = records
-            .values()
-            .find(|record| super::session::open_attempt(record, identity))
-        {
-            return Err(format!(
-                "Session start is blocked until this core's unfinished attempt \
-                 ({}) is reconciled: create a replacement only after that \
-                 attempt is known",
-                open.request
-            ));
-        }
-        records.insert(key.clone(), identity.clone());
-        set_ledger(document, &records);
-        Ok(())
-    })
-    .await
-    .map(|_| ())
-}
-
-/// Apply the reviewed structural edit and settle the ledger in one CAS write,
-/// re-reading the latest document first. Any failure leaves the terminal
-/// exposed as unplaced; it never replaces it.
-async fn place(
-    client: &Client,
-    request: &SessionRequest,
     facts: &SessionFacts,
-) -> Result<Written, String> {
-    let mut edit = request.creation.edit.clone();
-    match &mut edit.change {
-        Change::Split { terminal, .. } | Change::NewTab { terminal, .. } => {
-            *terminal = facts.address.clone();
-        }
-        _ => return Err("Invalid session placement".into()),
+    epoch: &str,
+    reviewed: Option<&super::session::Placement>,
+) -> Landed {
+    let current = match client
+        .doc_get(DocGetParams {
+            name: "hc-tui".into(),
+            on: None,
+        })
+        .await
+    {
+        Ok(current) => current,
+        Err(error) => return Landed::Unreadable(format!("the layout read failed: {error}")),
+    };
+    let document = match crate::structure::Document::decode(current.value) {
+        Ok(document) => document,
+        Err(error) => return Landed::Unreadable(format!("the layout did not decode: {error}")),
+    };
+    let mut records = match ledger(&document) {
+        Ok(records) => records,
+        Err(error) => return Landed::Unreadable(error),
+    };
+    let Some(record) = records.remove(key) else {
+        return Landed::Absent;
+    };
+    // A non-Placed row has no acceptance to publish; a pending write may
+    // still land after this read.
+    if record.stage != Stage::Placed {
+        return Landed::Absent;
     }
-    let is_new_tab = matches!(&edit.change, Change::NewTab { .. });
-    let adoption = request.creation.space_adoption.clone();
-    let order = request.creation.order.clone();
-    let key = request.request.clone();
-    let staged = super::session::record_for(request);
-    rpc::update(client, |document| {
-        let mut records = ledger(document)?;
-        // Fence first: this CAS may replay over a document another client has
-        // already changed. Only the exact staged identity may be promoted,
-        // and nothing structural is applied on any other record.
-        let Some(entry) = records.get(&key) else {
-            return Err("Session intent disappeared; reconcile it from the core".into());
+    if same_receipt(&record, reviewed, facts, epoch) {
+        let written = Written {
+            core: facts.core.clone(),
+            document,
+            version: current.version,
+            created: None,
         };
-        if entry.stage == Stage::Placed {
-            return Err("Session is already placed; the placement was not applied".into());
-        }
-        // Only this submit's own observed terminal may be promoted.
-        if entry.stage != Stage::Created
-            || entry.address.as_deref() != Some(facts.address.as_str())
-            || entry.created_ms != Some(facts.created_ms)
-        {
-            return Err("Session names another terminal than the reviewed one; \
-                 the placement was not applied"
-                .into());
-        }
-        if entry.core != staged.core
-            || entry.route != staged.route
-            || entry.cwd != staged.cwd
-            || entry.argv != staged.argv
-        {
-            return Err("Session identity changed; the stored attempt stands".into());
-        }
-        edit.apply(document)?;
-        if let Some(proposal) = &adoption {
-            document
-                .adoptions
-                .entry(edit.space.clone())
-                .or_insert_with(|| proposal.clone());
-        }
-        if is_new_tab {
-            let list = document
-                .order
-                .entry(edit.space.clone())
-                .or_insert_with(|| order.clone());
-            for id in &order {
-                if !list.contains(id) {
-                    list.push(id.clone());
-                }
-            }
-            if let Some(local) = super::edit::local_key(&edit.tab) {
-                let local = local.to_owned();
-                if !list.contains(&local) {
-                    list.push(local);
-                }
-            }
-        }
-        let Some(entry) = records.get_mut(&key) else {
-            return Err("Session intent disappeared; reconcile it from the core".into());
-        };
-        entry.stage = Stage::Placed;
-        entry.address = Some(facts.address.clone());
-        entry.created_ms = Some(facts.created_ms);
-        entry.pid = facts.pid;
-        entry.note.clear();
-        set_ledger(document, &records);
-        Ok(())
-    })
-    .await
+        return Landed::Confirmed(written, record);
+    }
+    Landed::Different(record)
 }
 
-/// The store answer; identity carries the status's note where it has one.
-fn outcome(mut identity: Recoverable, status: SessionStatus, written: Option<Written>) -> Outcome {
+/// The store answer. The returned identity is always the stage the answer
+/// actually proves: a `Ready` is `Placed` with the confirmed facts, an
+/// `Unplaced` is `Created` with the observed facts, and an unconfirmed write
+/// is never reported as placed.
+pub(super) fn outcome(
+    mut identity: Recoverable,
+    status: SessionStatus,
+    written: Option<Written>,
+) -> Outcome {
     match &status {
+        SessionStatus::Ready(facts) => {
+            identity.stage = Stage::Placed;
+            identity.address = Some(facts.address.clone());
+            identity.created_ms = Some(facts.created_ms);
+            identity.pid = facts.pid;
+            identity.note.clear();
+        }
+        SessionStatus::Unplaced(facts) => {
+            if identity.stage != Stage::Placed {
+                identity.stage = Stage::Created;
+            }
+            identity.address = Some(facts.address.clone());
+            identity.created_ms = Some(facts.created_ms);
+            identity.pid = facts.pid;
+        }
         SessionStatus::Denied(reason) | SessionStatus::Unknown(reason) => {
             identity.note = reason.clone();
         }
-        SessionStatus::Ready(_) => identity.note.clear(),
-        SessionStatus::Unplaced(_) | SessionStatus::Pending | SessionStatus::Failed(_) => {}
+        SessionStatus::Pending => {}
+        SessionStatus::Failed(_) => {}
     }
     Outcome::Session(Box::new(SessionResult {
         identity,
@@ -317,394 +332,16 @@ fn outcome(mut identity: Recoverable, status: SessionStatus, written: Option<Wri
     }))
 }
 
-/// Submit a reviewed session: adoption and placement are prepared and
-/// validated against a fresh document before the intent is claimed, the
-/// launch happens once, and every later write failure still reports the
-/// typed outcome.
-pub(super) async fn run(client: &Client, mut request: SessionRequest) -> Result<Outcome, String> {
-    if !request.target.core.is_empty() && client.core().id != request.target.core {
-        return Err("Core identity changed; review the session again".into());
-    }
-    if let Err(reason) = resolve_on(&request.target.route, None) {
-        return Err(reason);
-    }
-    if request.application.argv() != request.creation.params.argv
-        || (request.creation.params.argv.is_empty()
-            != matches!(request.application, Application::Shell))
-    {
-        return Err("The application does not match the reviewed program".into());
-    }
-    // Every method the launch and its settlement need, checked before
-    // anything is claimed: a core that cannot scan its own records is
-    // refused up front rather than after an unobservable launch.
-    for method in ["doc.get", "doc.set", "terminal.run", "terminal.list"] {
-        if let Some(reason) = client.explain_unavailable(method) {
-            return Err(reason);
-        }
-    }
-    // The same agreement and validation an ordinary create performs, before
-    // the intent is claimed: no launch on an unagreed or unplaceable edit.
-    // The workflow label is set first so agreement keeps it on every path.
-    request
-        .creation
-        .params
-        .labels
-        .insert(WORKFLOW_LABEL.to_owned(), request.request.clone());
-    super::adoption::prepare(client, &mut request.creation).await?;
-    let current = refresh(client).await?;
-    super::rpc::validate_creation(&request.creation, &current)?;
-    let identity = record_for(&request);
-    if let Some(open) = ledger(&current)?
-        .values()
-        .find(|record| super::session::open_attempt(record, &identity))
-    {
-        return Err(format!(
-            "An unfinished attempt already reviewed this session ({}); check it \
-             before choosing a distinct session",
-            open.request
-        ));
-    }
-    let mut params = request.creation.params.clone();
-    params.on = None;
-    params
-        .labels
-        .entry("herdr.seen".to_owned())
-        .or_insert_with(|| "0".to_owned());
-    if let Some(existing) = scan(client, &request.request, None).await {
-        return Ok(outcome(
-            identity,
-            SessionStatus::Denied(format!(
-                "a live terminal already carries this request ({})",
-                existing.address
-            )),
-            None,
-        ));
-    }
-    intend(client, &identity).await?;
-    let created = match client.terminal_run(params).await {
-        Ok(result) => result.terminal,
-        Err(error) => {
-            if let Some(reason) = refusal(&error) {
-                mark(
-                    client,
-                    &request.request,
-                    Stage::Settled,
-                    None,
-                    None,
-                    &reason,
-                )
-                .await;
-                return Ok(outcome(identity, SessionStatus::Denied(reason), None));
-            }
-            let reason = format!("{error}; the launch outcome is unobservable");
-            let mut identity = identity;
-            if let Some(failure) =
-                mark(client, &request.request, Stage::Intent, None, None, &reason).await
-            {
-                identity.note = format!("{reason}; ledger write failed: {failure}");
-            }
-            return Ok(outcome(identity, SessionStatus::Unknown(reason), None));
-        }
-    };
-    let facts = facts(&created, &request);
-    let epoch = epoch_of(&created);
-    let note = mark(
-        client,
-        &request.request,
-        Stage::Created,
-        Some(&facts),
-        Some(&epoch),
-        "created; placing",
-    )
-    .await;
-    let mut identity = identity;
-    identity.epoch = epoch;
-    if let Some(failure) = &note {
-        identity.note = format!("ledger write failed: {failure}");
-    }
-    match place(client, &request, &facts).await {
-        Ok(written) => Ok(outcome(
-            identity,
-            SessionStatus::Ready(facts),
-            Some(written),
-        )),
-        Err(error) => {
-            // The placement's write may have landed with only its reply lost.
-            // A fresh read that shows this exact request placed with this
-            // exact terminal is the confirmed placement — never a guess.
-            match landed(client, &request, &facts).await {
-                Some(Landed::Confirmed(written)) => Ok(outcome(
-                    identity,
-                    SessionStatus::Ready(facts),
-                    Some(written),
-                )),
-                // The document holds a different placement for this request:
-                // a concurrent client placed it elsewhere. The staged record
-                // is never demoted to `Unplaced` (a row the recovery list
-                // filters out), so report the conflict explicitly with both
-                // identities and send nothing.
-                Some(Landed::Different(record)) => {
-                    let stored = record
-                        .address
-                        .clone()
-                        .unwrap_or_else(|| "an unrecorded address".into());
-                    let reason = format!(
-                        "{error}; the layout already placed this request at {stored} \
-                         with another incarnation, while this submit created {} ({} ms). \
-                         The stored placement stands; this terminal is not placed and \
-                         will not be launched again",
-                        facts.address, facts.created_ms
-                    );
-                    let mut identity = identity;
-                    identity.note = reason.clone();
-                    Ok(outcome(identity, SessionStatus::Failed(reason), None))
-                }
-                None => {
-                    let note = format!("created, not placed: {error}");
-                    mark(
-                        client,
-                        &request.request,
-                        Stage::Created,
-                        Some(&facts),
-                        None,
-                        &note,
-                    )
-                    .await;
-                    identity.note = note;
-                    Ok(outcome(identity, SessionStatus::Unplaced(facts), None))
-                }
-            }
-        }
-    }
-}
-
-/// What a fresh document says about a placement whose reply was lost.
-enum Landed {
-    /// This request is `Placed` with exactly this terminal: the write landed.
-    Confirmed(Written),
-    /// This request is `Placed`, but with another address or incarnation.
-    Different(Recoverable),
-}
-
-/// Read the owned document once after an uncertain placement write. `None`
-/// means nothing placed this request, so the caller's own status stands —
-/// including a document this read could not obtain.
-async fn landed(client: &Client, request: &SessionRequest, facts: &SessionFacts) -> Option<Landed> {
-    let current = client
-        .doc_get(DocGetParams {
-            name: "hc-tui".into(),
-            on: None,
-        })
-        .await
-        .ok()?;
-    let document = crate::structure::Document::decode(current.value).ok()?;
-    let record = ledger(&document).ok()?.remove(&request.request)?;
-    if record.stage != Stage::Placed {
-        return None;
-    }
-    if record.address.as_deref() == Some(facts.address.as_str())
-        && record.created_ms == Some(facts.created_ms)
-        && record
-            .pid
-            .is_none_or(|pid| facts.pid.is_none_or(|known| known == pid))
-    {
-        return Some(Landed::Confirmed(Written {
-            core: request.target.core.clone(),
-            document,
-            version: current.version,
-            created: None,
-        }));
-    }
-    Some(Landed::Different(record))
-}
-
-/// Place an accepted existing terminal into the owned layout. It never
-/// launches: the terminal is first re-read under the accepted address and
-/// incarnation, then promoted through the same fenced CAS a submit uses.
-pub(super) async fn place_existing(
-    client: &Client,
-    place: super::session::PlaceRequest,
-) -> Result<Outcome, String> {
-    let facts = &place.facts;
-    if client.core().id != facts.core {
-        return Err("Core identity changed; review the session again".into());
-    }
-    if let Err(reason) = resolve_on(&facts.route, None) {
-        return Err(reason);
-    }
-    for method in ["doc.get", "doc.set", "terminal.get"] {
-        if let Some(reason) = client.explain_unavailable(method) {
-            return Err(reason);
-        }
-    }
-    let identity = record_for(&place.request);
-    let Some(record) = read(client, &facts.address).await else {
-        return Ok(outcome(
-            identity,
-            SessionStatus::Denied(format!("{} is no longer on this core", facts.address)),
-            None,
-        ));
-    };
-    if !exact(&record, &facts.request, Some(facts)) {
-        return Ok(outcome(
-            identity,
-            SessionStatus::Denied(format!(
-                "{} is not the accepted incarnation of this request",
-                facts.address
-            )),
-            None,
-        ));
-    }
-    let staged = facts.clone();
-    // Seed the record, then promote it through the fenced placement. The
-    // seed never overwrites an existing record.
-    let seed = identity.clone();
-    rpc::update(client, |document| {
-        let mut records = ledger(document)?;
-        if records.contains_key(&seed.request) {
-            return Ok(());
-        }
-        let mut record = seed.clone();
-        record.stage = Stage::Created;
-        record.address = Some(staged.address.clone());
-        record.created_ms = Some(staged.created_ms);
-        record.pid = staged.pid;
-        records.insert(seed.request.clone(), record);
-        set_ledger(document, &records);
-        Ok(())
-    })
-    .await?;
-    match place(client, &place.request, &staged).await {
-        Ok(written) => {
-            let mut identity = identity;
-            identity.stage = Stage::Placed;
-            identity.address = Some(staged.address.clone());
-            identity.created_ms = Some(staged.created_ms);
-            identity.pid = staged.pid;
-            Ok(outcome(
-                identity,
-                SessionStatus::Ready(staged),
-                Some(written),
-            ))
-        }
-        Err(error) => {
-            if let Some(Landed::Confirmed(written)) = landed(client, &place.request, &staged).await
-            {
-                return Ok(outcome(
-                    identity,
-                    SessionStatus::Ready(staged),
-                    Some(written),
-                ));
-            }
-            let mut identity = identity;
-            identity.note = format!("not placed: {error}");
-            Ok(outcome(identity, SessionStatus::Unplaced(staged), None))
-        }
-    }
-}
-
-/// The fresh ledger record for a stored identity, if the document still has
-/// one. Reconcile trusts this, never an in-memory copy.
-async fn freshen(client: &Client, identity: &Recoverable) -> Result<Option<Recoverable>, String> {
-    let document = refresh(client).await?;
-    Ok(ledger(&document)?.remove(&identity.request))
-}
-
-/// Reconcile a stored identity from the core's records. It never launches,
-/// never promotes another incarnation, never demotes a placed record, and
-/// leaves absence `Unknown`.
-pub(super) async fn reconcile(client: &Client, identity: Recoverable) -> Result<Outcome, String> {
-    if client.core().id != identity.core {
-        return Err("Core identity changed; reconcile on the originating core".into());
-    }
-    let identity = freshen(client, &identity)
-        .await?
-        .ok_or("No session intent for this request on this core; nothing was launched again")?;
-    let observed = match &identity.address {
-        Some(address) => read(client, address)
-            .await
-            .filter(|record| exact(record, &identity.request, identity.facts().as_ref())),
-        None => scan(client, &identity.request, None).await,
-    };
-    // A record whose origin epoch has changed cannot be told apart from a
-    // replacement at the same address: report the fence, never adopt it.
-    if let Some(record) = &observed
-        && !identity.epoch.is_empty()
-        && !epoch_of(record).is_empty()
-        && epoch_of(record) != identity.epoch
-    {
-        let note = "The core restarted since this attempt; its stored address may \
-                    name another terminal, so nothing was adopted"
-            .to_owned();
-        mark(client, &identity.request, identity.stage, None, None, &note).await;
-        let mut identity = identity;
-        identity.note = note.clone();
-        return Ok(outcome(identity, SessionStatus::Unknown(note), None));
-    }
-    if identity.stage == Stage::Placed {
-        // Already in the owned layout: report it as placed and stop. A lost
-        // acknowledgement never demotes it.
-        let Some(record) = observed else {
-            return Ok(outcome(
-                identity,
-                SessionStatus::Failed(
-                    "the placed terminal is gone; its layout tombstone stands".into(),
-                ),
-                None,
-            ));
-        };
-        let facts = SessionFacts {
-            core: identity.core.clone(),
-            route: identity.route.clone(),
-            request: identity.request.clone(),
-            address: record.address.clone(),
-            created_ms: record.created_ms,
-            pid: record.pid,
-        };
-        return Ok(outcome(identity, SessionStatus::Ready(facts), None));
-    }
-    let Some(record) = observed else {
-        if identity.stage == Stage::Settled {
-            return Ok(outcome(identity.clone(), identity.status(), None));
-        }
-        let note = "no terminal carries this request; not replayed".to_owned();
-        // The stage stands: only the observation is recorded, so a later
-        // reconcile still reads the same intent.
-        mark(client, &identity.request, identity.stage, None, None, &note).await;
-        let mut identity = identity;
-        identity.note = note.clone();
-        return Ok(outcome(identity, SessionStatus::Unknown(note), None));
-    };
-    let facts = SessionFacts {
-        core: identity.core.clone(),
-        route: identity.route.clone(),
-        request: identity.request.clone(),
-        address: record.address.clone(),
-        created_ms: record.created_ms,
-        pid: record.pid,
-    };
-    let note = "found after a lost acknowledgement; not placed";
-    mark(
-        client,
-        &identity.request,
-        Stage::Created,
-        Some(&facts),
-        None,
-        note,
-    )
-    .await;
-    let mut identity = identity;
-    identity.note = note.to_owned();
-    Ok(outcome(identity, SessionStatus::Unplaced(facts), None))
-}
-
 /// The owned document as the watcher last read it, refusing to answer from a
 /// failed read: a stale or empty copy is never coverage. Only a successful
 /// read of the watched document counts, which also covers the case where the
 /// document has never been written (an empty ledger is authoritative then).
-pub fn owned(view: &hc_proto::watch::View) -> Result<crate::structure::Document, String> {
-    if view.link != hc_proto::watch::Link::Online {
-        return Err("The core inventory is offline; attempts are unavailable".into());
+pub(super) fn owned(view: &hc_proto::watch::View) -> Result<crate::structure::Document, String> {
+    if view.link != hc_proto::watch::Link::Online || view.rpc != hc_proto::watch::Link::Online {
+        return Err("The core is offline; attempts are unavailable".into());
+    }
+    if view.inventory.is_stale() {
+        return Err("The core inventory is stale; attempts are unavailable".into());
     }
     let key = hc_proto::watch::DocKey {
         machine: None,
@@ -721,10 +358,4 @@ pub fn owned(view: &hc_proto::watch::View) -> Result<crate::structure::Document,
         return Err("The layout document is still being read; attempts are unavailable".into());
     }
     crate::structure::Document::decode_ref(&document.value)
-}
-
-/// Whether a durable record already names this request, so a blind re-create
-/// is not the safe default. `Err` means coverage is unknown.
-pub fn recorded(view: &hc_proto::watch::View, request: &str) -> Result<bool, String> {
-    Ok(ledger(&owned(view)?)?.contains_key(request))
 }

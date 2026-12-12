@@ -319,3 +319,183 @@ async fn an_evicted_screen_is_reopened_cold_with_history() {
     assert_eq!(cold_params.history, DEFAULT_ATTACH_HISTORY_LINES);
     drop(cold);
 }
+
+/// One opened wire's DATA up to its CLOSE; ack that CLOSE so the peer's
+/// detach returns. Every byte-kind other than DATA is discarded.
+async fn drain_data_to_close(mut core: testcore::FakeCore, channel: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    loop {
+        let frame = core.read_stream(channel).await;
+        match frame.kind {
+            Kind::Data => data.extend_from_slice(&frame.payload),
+            Kind::Close => {
+                core.send_stream(channel, Kind::Close, b"").await;
+                return data;
+            }
+            // Control traffic is not the witness: only DATA decides which
+            // wire carried the marker, and the CLOSE ends the drain.
+            Kind::Credit
+            | Kind::Resize
+            | Kind::Focus
+            | Kind::Facts
+            | Kind::AutomaticInput
+            | Kind::QuietHumanRelease => {}
+            kind => panic!("unexpected {kind:?} on channel {channel}"),
+        }
+    }
+}
+
+/// The same live watcher path as input dispatch uses; both fake peers stay
+/// alive while the pane wires are exercised.
+async fn watcher_app(
+    terminals: [hc_proto::terminal::Terminal; 2],
+) -> (
+    App,
+    mpsc::Receiver<(testcore::FakeCore, AttachParams)>,
+    testcore::FakeCore,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sub_tx, mut sub_rx) = mpsc::channel(1);
+    let (_, sub) = testcore::openers(sub_tx);
+    let (rpc_tx, rpc_rx) = mpsc::channel(1);
+    let (rpc, _) = testcore::openers(rpc_tx);
+    let rpc_fake = testcore::spawn_fake(rpc_rx, |core, _| Box::pin(testcore::serve_rpc(core)));
+    let watcher = Watcher::with_openers(rpc, sub, Default::default());
+    let config = crate::config::Config::default();
+    let shell = crate::chrome::ClientShellConfig::from_config(
+        &config,
+        None,
+        None,
+        std::path::PathBuf::new(),
+    );
+    let mut app = App::new(
+        watcher,
+        Arc::new(|_| unreachable!("rebuilt over with_openers")),
+        config.live_keybinds(),
+        shell,
+        Arc::new(Probe::default()),
+    );
+    let requests = with_openers(&mut app);
+    let mut subscription = timeout(testcore::DEADLINE, sub_rx.recv())
+        .await
+        .expect("subscription deadline")
+        .expect("subscription open");
+    subscription.read_hello().await;
+    let records = terminals
+        .iter()
+        .map(|t| serde_json::to_value(t).expect("record"))
+        .collect::<Vec<_>>();
+    testcore::serve_subscribe(
+        &mut subscription,
+        serde_json::json!({"seq": 1, "terminals": records}),
+    )
+    .await;
+    testcore::await_view(&app.watcher, |view| {
+        matches!(view.link, hc_proto::watch::Link::Online)
+            && matches!(view.rpc, hc_proto::watch::Link::Online)
+            && terminals
+                .iter()
+                .all(|term| view.inventory.get(&term.address).is_some())
+    })
+    .await;
+    (app, requests, subscription, rpc_fake)
+}
+
+/// Replies to the next attach and returns its wire, asserting the terminal
+/// and role the scenario expects. Ordinary (unmanaged) terminals: nothing
+/// here keys on `created_ms`/`pid`.
+async fn attach_on(
+    app: &mut App,
+    requests: &mut mpsc::Receiver<(testcore::FakeCore, AttachParams)>,
+    terminal: &str,
+    observe: bool,
+    channel: u32,
+) -> testcore::FakeCore {
+    let (core, params) = next_attach(app, requests).await;
+    assert_eq!(params.terminal, terminal);
+    assert_eq!(params.observe, observe, "{terminal} observe role");
+    serve(core, &params, channel).await
+}
+
+/// Exactly one `App::dispatch_input` paste lands on the painted Active t2
+/// wire, and every wire this watcher fixture opens ends by CLOSE+ack with no
+/// close failure. The real watcher retains the seeded inventory through
+/// input reconciliation. Only opened wires are claimed — never a size
+/// lease this fixture does not create.
+#[tokio::test]
+async fn one_marker_on_the_active_wire_and_every_opened_wire_closes_clean() {
+    const MARKER: &[u8] = b"witness-marker";
+    let seeded = |address: &str, space: &str| {
+        let mut record = crate::sidebar::fixture::term(address);
+        record.labels.insert("herdr.space".into(), space.into());
+        record.labels.insert("herdr.tab".into(), "tab".into());
+        record
+    };
+    let (mut app, mut requests, _subscription, _rpc) =
+        watcher_app([seeded("t1", "space-t1"), seeded("t2", "space-t2")]).await;
+    // Determinism: focus t1 before the first reconcile, so its single
+    // initial attach target is t1 whichever pane the projection orders first.
+    app.focused = Some("t1".into());
+    app.on_view();
+    assert_eq!(app.focused.as_deref(), Some("t1"));
+
+    // t1 Active, painted: the ordinary wire (channel 1).
+    let mut prior_core = attach_on(&mut app, &mut requests, "t1", false, 1).await;
+    prior_core
+        .send_stream(1, Kind::Data, b"\x1b[?9001h$ ")
+        .await;
+    drive_until(&mut app, |app| app.pane.painted_active_attach().is_some()).await;
+    // The tab switch parks this wire and unpark drains it; the peer reads
+    // concurrently from here, so the switch never waits on it.
+    let prior = tokio::spawn(drain_data_to_close(prior_core, 1));
+
+    // Leave t1 for t2: the observe-only t1 wire (2) and t2 Active wire (3).
+    visit(&mut app, "t2");
+    let mut observer_core = attach_on(&mut app, &mut requests, "t1", true, 2).await;
+    let mut t2_core = attach_on(&mut app, &mut requests, "t2", false, 3).await;
+    t2_core.send_stream(3, Kind::Data, b"\x1b[?9001h$ ").await;
+    drive_until(&mut app, |app| app.pane.painted_active_attach().is_some()).await;
+    let paint = [WARM, b"cached t1\x1b[?9001l"].concat();
+    observer_core.send_stream(2, Kind::Data, &paint).await;
+    drive_until(&mut app, |app| {
+        app.observers.get("t1").is_some_and(|o| o.has_fresh_paint())
+    })
+    .await;
+
+    // Reconcile through the real input entry point and paste only on t2.
+    app.dispatch_input(UiEvent::Paste(MARKER.to_vec()));
+    assert!(
+        app.pane.painted_active_attach().is_some(),
+        "the input did not revoke the painted Active wire"
+    );
+
+    // The run loop's exit order: close the UI receiver, then shut down while
+    // both remaining peers ack their CLOSE. The deadline bounds that
+    // positive wait; it is not an absence probe.
+    app.pane_rx.close();
+    let ((), observer, active) = timeout(testcore::DEADLINE, async {
+        tokio::join!(
+            app.shutdown_panes(),
+            drain_data_to_close(observer_core, 2),
+            drain_data_to_close(t2_core, 3),
+        )
+    })
+    .await
+    .expect("every opened wire answers CLOSE and shutdown returns");
+    let prior = timeout(testcore::DEADLINE, prior)
+        .await
+        .expect("the retired t1 wire answers CLOSE")
+        .expect("retired t1 peer");
+
+    assert_eq!(
+        app.failure(),
+        None,
+        "no opened wire failed its ordered close"
+    );
+    assert_eq!(
+        active, MARKER,
+        "the Active wire carries only the one marker"
+    );
+    assert!(observer.is_empty(), "the observe-only wire saw no marker");
+    assert!(prior.is_empty(), "the retired t1 wire saw no marker");
+}

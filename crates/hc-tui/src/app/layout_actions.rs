@@ -32,12 +32,6 @@ impl App {
             .focused_tab_id
             .as_ref()
             .and_then(|id| self.projection.layouts.get(id));
-        // Focus/swap navigation follows what the frame draws: the profile's
-        // presentation when one is active, else the canonical tree.
-        let root = presented.and_then(|t| t.view_root()).cloned();
-        // Manual resize and swap keep rebasing on the canonical tree: the
-        // layout edit reads `TabLayout.root`, which holds the saved splits
-        // and manual ratios, so a derived presentation never moves them.
         let direction = match action {
             A::FocusPaneLeft | A::SwapPaneLeft | A::ResizePaneLeft => Some(D::Left),
             A::FocusPaneDown | A::SwapPaneDown | A::ResizePaneDown => Some(D::Down),
@@ -45,24 +39,22 @@ impl App {
             A::FocusPaneRight | A::SwapPaneRight | A::ResizePaneRight => Some(D::Right),
             _ => None,
         };
-        let area = self
-            .shell
-            .layout_config()
-            .layout(
-                self.area.0,
-                self.area.1,
-                self.shell_state.sidebar_collapsed,
-                tabs.len(),
-                self.sidebar_width,
-            )
-            .pane_surface;
-        let neighbour = root.as_ref().and_then(|root| {
+        let area = super::pane_geometry::shell_layout(self, self.area.0, self.area.1).pane_surface;
+        let neighbour = || {
+            let direction = direction?;
+            if self.effective_zoom().is_some() {
+                return None;
+            }
+            let root = presented?.view_root()?;
+            if super::pane_geometry::pane_infos(self, area).len() < 2 {
+                return None;
+            }
             let (layout, ids) = root.layout(focus.as_deref());
             let panes = layout.panes(area);
-            let focused = panes.iter().find(|p| p.is_focused)?;
-            let id = crate::layout::find_in_direction(focused, direction?, &panes)?;
+            let focused = panes.iter().find(|pane| pane.is_focused)?;
+            let id = crate::layout::find_in_direction(focused, direction, &panes)?;
             ids.get(&id).cloned()
-        });
+        };
         match action {
             A::SwitchTab(index) => {
                 if let Some(tab) = tabs.get(index) {
@@ -163,7 +155,7 @@ impl App {
                 }
             }
             A::CyclePaneNext | A::CyclePanePrevious => {
-                if let Some(root) = root {
+                if let Some(root) = presented.and_then(|tab| tab.root.as_ref()) {
                     let ids = root.terminals();
                     let at = ids
                         .iter()
@@ -189,16 +181,30 @@ impl App {
                 }
             }
             A::FocusPaneLeft | A::FocusPaneDown | A::FocusPaneUp | A::FocusPaneRight => {
+                let neighbour = neighbour();
                 if neighbour.is_some() {
                     self.focused = neighbour;
                 }
             }
-            A::SwapPaneLeft | A::SwapPaneDown | A::SwapPaneUp | A::SwapPaneRight => {
-                if let (Some(first), Some(second)) = (focus, neighbour) {
+            A::SwapPaneLeft | A::SwapPaneDown | A::SwapPaneUp | A::SwapPaneRight
+                if presented.is_some_and(|tab| tab.presentation.is_none()) =>
+            {
+                if let (Some(second), Some(first)) = (neighbour(), focus) {
                     self.edit_layout(Change::Swap { first, second });
                 }
             }
-            A::ResizePaneLeft | A::ResizePaneDown | A::ResizePaneUp | A::ResizePaneRight => {
+            A::ResizePaneLeft | A::ResizePaneDown | A::ResizePaneUp | A::ResizePaneRight
+                if self.effective_zoom().is_none()
+                    && presented.is_some_and(|tab| {
+                        tab.presentation.is_none()
+                            && matches!(
+                                tab.root.as_ref(),
+                                Some(crate::structure::Tree::Split { .. })
+                            )
+                    }) =>
+            {
+                // The resize engine can use the opposite edge even when
+                // there is no pane in the requested direction.
                 if let (Some(terminal), Some(direction)) = (focus, direction) {
                     self.edit_layout(Change::Resize {
                         terminal,
@@ -209,8 +215,10 @@ impl App {
                 }
             }
             A::Zoom => {
-                if let Some(id) = focus {
-                    self.toggle_zoom(id);
+                if self.shell_state.zoom.is_transient() {
+                    self.toggle_zoom_focused();
+                } else if let Some(id) = focus {
+                    self.edit_layout(Change::Zoom(id));
                 }
             }
             A::EnterResizeMode => self.mode = Mode::Resize,

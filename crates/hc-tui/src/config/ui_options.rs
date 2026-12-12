@@ -93,6 +93,8 @@ pub struct UiConfig {
     pub sidebar: SidebarConfig,
     /// Accent color for highlights, borders, and navigation UI.
     pub accent: String,
+    /// Keep zoom in this client instead of writing shared tab zoom. Default: false.
+    pub transient_zoom: bool,
 }
 
 impl Default for UiConfig {
@@ -133,6 +135,7 @@ impl Default for UiConfig {
             popup_shadow: true,
             sidebar: SidebarConfig::default(),
             accent: "cyan".into(),
+            transient_zoom: false,
         }
     }
 }

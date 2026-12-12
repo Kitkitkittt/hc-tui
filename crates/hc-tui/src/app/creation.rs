@@ -1,6 +1,6 @@
 //! Create neutral labeled terminals without rewriting the foreign document.
 use super::*;
-use crate::operations::{Action, Change, Creation, Member, Promotion};
+use crate::operations::{Change, Creation, Member, Promotion};
 use std::collections::BTreeMap;
 
 pub(super) fn opaque_id() -> Result<String, String> {
@@ -257,7 +257,7 @@ impl App {
             edit,
             order: space.tabs.iter().map(|t| t.id.clone()).collect(),
             space_adoption: None,
-            report_created: false,
+            command_pane: None,
             promotion: promote.then(|| {
                 let key = crate::project::layout_key(machine, &space.id);
                 let proposal = crate::structure::Adoption {
@@ -394,7 +394,7 @@ impl App {
                 },
             },
             promotion: None,
-            report_created: false,
+            command_pane: None,
             space_adoption: Some(crate::structure::Adoption {
                 machine: machine.map(str::to_owned),
                 space: raw_space,
@@ -409,7 +409,7 @@ impl App {
     }
     pub(super) fn split_pane(&mut self, vertical: bool) {
         match self.creation(Some(vertical), false) {
-            Ok(creation) => self.submit_action(Action::Create(Box::new(creation))),
+            Ok(creation) => self.review_shortcut_creation(creation),
             Err(error) => self.show_notice("Split unavailable", &error),
         }
     }

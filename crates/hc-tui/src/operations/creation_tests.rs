@@ -3,6 +3,10 @@ use super::*;
 use crate::{structure::Tree, testcore};
 use serde_json::json;
 
+/// The two promotions below are a `keys.command` `type = "pane"` split: the
+/// overlay's one-shot shell line (`app::popup`) leaves `line` set, so the
+/// split is a real caller of this path rather than the refused ordinary
+/// shell. The line is the first thing the transport must carry.
 #[tokio::test]
 async fn creation_uses_cas_agreed_adoption_and_preserves_foreign_labels() {
     let (mut store, mut core) = store();
@@ -58,6 +62,8 @@ async fn creation_uses_cas_agreed_adoption_and_preserves_foreign_labels() {
         core.reply(&read["id"], json!({"value":adopted,"version":2}))
             .await;
         let run = next(&mut core, "terminal.run").await;
+        assert_eq!(run["params"]["line"], "cargo watch");
+        assert_eq!(run["params"]["rm"], true);
         assert_eq!(run["params"]["labels"]["herdr.space"], "agreed");
         assert_eq!(run["params"]["labels"]["herdr.tab"], "tab-id");
         assert_eq!(run["params"]["labels"]["herdr.seen"], "0");
@@ -69,27 +75,31 @@ async fn creation_uses_cas_agreed_adoption_and_preserves_foreign_labels() {
             .await;
         let write = next(&mut core, "doc.set").await;
         let document = Document::decode(write["params"]["value"].clone()).unwrap();
-        assert_eq!(
-            document.tabs[&expected_key]
-                .root
-                .as_ref()
-                .unwrap()
-                .terminals(),
-            ["t1", "t2"]
-        );
+        let tab = &document.tabs[&expected_key];
+        assert_eq!(tab.root.as_ref().unwrap().terminals(), ["t1", "t2"]);
+        // The command overlay is the focused pane; the split is not zoomed.
+        assert_eq!(tab.focused.as_deref(), Some("t2"));
+        assert_eq!(tab.zoomed, None);
         core.reply(&write["id"], json!({"version":3})).await;
     });
+    let mut placement = edit(Change::Split {
+        target: "t1".into(),
+        terminal: String::new(),
+        vertical: false,
+        zoomed: false,
+    });
+    // The agreement re-points the split at the adopted tab, so the anchor
+    // carries the incarnation it had when the split was constructed.
+    placement.incarnations.insert("t1".into(), 1);
     let creation = Creation {
         params: RunParams {
+            line: Some("cargo watch".into()),
+            rm: true,
             labels: BTreeMap::from([("herdr.seen".into(), "0".into())]),
             ..Default::default()
         },
-        edit: edit(Change::Split {
-            target: "t1".into(),
-            terminal: String::new(),
-            vertical: false,
-            zoomed: false,
-        }),
+        edit: placement,
+        command_pane: Some(0),
         space_adoption: None,
         promotion: Some(Promotion {
             key: old_space,
@@ -105,7 +115,6 @@ async fn creation_uses_cas_agreed_adoption_and_preserves_foreign_labels() {
             }],
             stale_tabs: Default::default(),
         }),
-        report_created: false,
         order: vec![],
     };
     store
@@ -123,16 +132,18 @@ async fn creation_uses_cas_agreed_adoption_and_preserves_foreign_labels() {
 
 /// A concurrent client may already have labelled a member while this
 /// promotion was being constructed. That carrier is inside the batch, so
-/// the agreed tab is reused and the member is not rewritten.
+/// the agreed tab is reused and the member is not rewritten. The split is
+/// the same command-pane caller as above, so it reaches the promotion.
 #[tokio::test]
 async fn creation_reuses_a_stored_tab_carried_only_by_a_current_member() {
     let (mut store, mut core) = store();
-    let placement = edit(Change::Split {
+    let mut placement = edit(Change::Split {
         target: "t1".into(),
         terminal: String::new(),
         vertical: false,
         zoomed: false,
     });
+    placement.incarnations.insert("t1".into(), 1);
     let old_tab = placement.tab.clone();
     let old_space = placement.space.clone();
     let chosen = crate::structure::Adoption {
@@ -188,10 +199,13 @@ async fn creation_reuses_a_stored_tab_carried_only_by_a_current_member() {
     });
     let creation = Creation {
         params: RunParams {
+            line: Some("cargo watch".into()),
+            rm: true,
             labels: BTreeMap::from([("herdr.seen".into(), "0".into())]),
             ..Default::default()
         },
         edit: placement,
+        command_pane: Some(0),
         space_adoption: None,
         promotion: Some(Promotion {
             key: old_space,
@@ -207,7 +221,6 @@ async fn creation_reuses_a_stored_tab_carried_only_by_a_current_member() {
             }],
             stale_tabs: Default::default(),
         }),
-        report_created: false,
         order: vec![],
     };
     store

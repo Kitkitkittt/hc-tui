@@ -31,6 +31,12 @@ fn visible_pane_event(pane: &mut pane::Pane, event: PaneEv, now: Instant) -> boo
     }
 }
 
+/// The shared focus every follower keys on: the exact Core, the published
+/// revision and the target address — never a hash, and never the document
+/// version, so a write that only moves a tree, a profile or an opaque field
+/// cannot replay whoever last focused a pane.
+pub(super) type FocusStamp = (String, u64, Option<String>);
+
 impl App {
     pub(super) async fn shutdown_panes(&mut self) {
         let mut closing = tokio::task::JoinSet::new();
@@ -85,6 +91,14 @@ impl App {
         self.displayed_pane_mut(&id)
             .is_some_and(|pane| pane.page_scroll(key))
     }
+    /// Adopt a focus another client published, once per exact
+    /// `(Core, revision, target)`.
+    ///
+    /// The comparison is the revision and address, never the document
+    /// version: a profile or tree write bumps the version while `focus`
+    /// still names whoever edited last, and following by version would
+    /// replay that stale pane on every such write. An explicit re-focus of
+    /// the same pane still advances the revision, so it lands once.
     pub(super) fn follow_shared_focus(&mut self) {
         if self.pending_actions > 0 {
             return;
@@ -96,48 +110,41 @@ impl App {
         let Some(stored) = self.view.documents.get(&key).filter(|d| d.error.is_none()) else {
             return;
         };
-        let stamp = (
+        let Ok(document) = crate::structure::Document::decode_ref(&stored.value) else {
+            return;
+        };
+        let stamp: FocusStamp = (
             self.view
                 .core
                 .as_ref()
                 .map(|c| c.id.clone())
                 .unwrap_or_default(),
-            stored.version,
+            document.focus_revision,
+            document.focus.clone(),
         );
         if self.layout_seen.as_ref() == Some(&stamp) {
             return;
         }
-        if let Ok(document) = crate::structure::Document::decode_ref(&stored.value) {
-            if let Some(focus) = document.focus {
-                if self.view.inventory.get(&focus).is_none() {
-                    return;
-                }
-                self.focused = Some(focus);
+        // A legacy target change (no revision) and an explicit same-target
+        // focus both land once. A target this client cannot show yet is left
+        // unstamped, so a later publish — the inventory update that adds it —
+        // retries instead of dropping the focus permanently.
+        if let Some(focus) = document.focus {
+            if self.view.inventory.get(&focus).is_none() {
+                return;
             }
-            self.layout_seen = Some(stamp);
+            self.focused = Some(focus);
         }
+        self.layout_seen = Some(stamp);
     }
 
     pub(super) fn visible_panes(&self) -> Vec<String> {
-        let Some(tab) = self
-            .projection
-            .snapshot
-            .focused_tab_id
-            .as_ref()
-            .and_then(|id| self.projection.layouts.get(id))
-        else {
-            return self.focused.iter().cloned().collect();
-        };
-        let root = tab.view_root();
-        if let Some(zoomed) = root.and_then(|root| {
-            self.shell_state.zoomed_terminal(
-                self.projection.snapshot.focused_tab_id.as_deref(),
-                |id| root.terminals().iter().any(|member| member == id),
-            )
-        }) {
-            return vec![zoomed.to_owned()];
-        }
-        root.map(|r| r.terminals()).unwrap_or_default()
+        let layout = pane_geometry::shell_layout(self, self.area.0, self.area.1);
+        pane_geometry::pane_infos(self, layout.pane_surface)
+            .into_iter()
+            .map(|info| info.id)
+            .filter(|id| !id.is_empty())
+            .collect()
     }
 
     pub(super) fn sync_observers(&mut self) {

@@ -14,7 +14,8 @@ use super::{
     endpoints::endpoint_status_presentation,
     help::CursorState,
     navigator::{
-        NavigatorFilter, NavigatorState, NavigatorTarget, navigator_rows, navigator_selected_index,
+        CardFit, NavigatorFilter, NavigatorState, NavigatorTarget, navigator_rows,
+        navigator_selected_index,
     },
     palette::Palette,
     popup_frame::{PopupChrome, open_from_border_size, overlay_bg},
@@ -25,6 +26,16 @@ use super::{
     text_editor,
 };
 
+/// One card as it was actually drawn this frame, reported back so a confirm
+/// can require the same card still fit: its rectangle, its confirm key and
+/// whether every material line showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawnCard {
+    pub rect: Rect,
+    pub confirm_key: Option<char>,
+    pub fit: CardFit,
+}
+
 #[derive(Default)]
 pub(crate) struct NavigatorRender {
     pub area: Rect,
@@ -33,6 +44,8 @@ pub(crate) struct NavigatorRender {
     pub scrollbar: Rect,
     pub metrics: Option<ScrollMetrics>,
     pub cursor: Option<CursorState>,
+    /// The open card drawn this frame, when there was one.
+    pub card: Option<DrawnCard>,
 }
 
 fn status_dot(status: AgentStatus) -> &'static str {
@@ -72,7 +85,11 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         br.x + 2,
         br.y,
         br.width.saturating_sub(4),
-        if n.session_manager { " Sessions " } else { " Go to " },
+        if n.session_manager {
+            " Sessions "
+        } else {
+            " Go to "
+        },
         Style::default().fg(p.accent).bg(bg),
     );
     let rows = navigator_rows(endpoints, active_endpoint_id, n);
@@ -105,8 +122,32 @@ pub(crate) fn render_navigator_overlay_with_shadow(
             "terminals"
         }
     );
+    // Unknown coverage is named, never shown as an empty attempt list; a
+    // known manager lists how many unresolved attempts, placed receipts and
+    // proven retirements, and says when a history itself could not be read.
+    let attempts = n.recovery.as_deref().map_or(0, <[_]>::len);
     let recovery_unknown = n.session_manager && n.recovery.is_none();
-    let count = if recovery_unknown { "Attempts unavailable" } else { &count };
+    let plural =
+        |count: usize, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    let history = if n.receipts_unknown {
+        "receipts unavailable".to_owned()
+    } else if n.retired_unknown {
+        "retirements unavailable".to_owned()
+    } else {
+        let placed = plural(n.receipts.len(), "receipt");
+        match n.retired.len() {
+            0 => placed,
+            retired => format!("{placed} · {}", plural(retired, "retired")),
+        }
+    };
+    let recovery_summary = format!("{} · {history}", plural(attempts, "attempt"));
+    let count = if recovery_unknown {
+        "Attempts unavailable"
+    } else if n.session_manager {
+        &recovery_summary
+    } else {
+        &count
+    };
     put_text(
         b,
         i.x,
@@ -137,16 +178,34 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         i,
         i.y,
         count,
-        Style::default().fg(if recovery_unknown { p.red } else { p.overlay0 }).bg(bg),
+        Style::default()
+            .fg(if recovery_unknown { p.red } else { p.overlay0 })
+            .bg(bg),
     );
-    put_text(
-        b,
-        i.x,
-        i.y + 1,
-        i.width,
-        &"─".repeat(i.width as usize),
-        Style::default().fg(elev.border_muted).bg(bg),
-    );
+    if recovery_unknown {
+        let reason = if n.route.is_none() {
+            " No core identity yet; attempts cannot be scoped"
+        } else {
+            " Attempt coverage unknown: the stored ledger could not be read"
+        };
+        put_text(
+            b,
+            i.x,
+            i.y + 1,
+            i.width,
+            reason,
+            Style::default().fg(p.red).bg(bg),
+        );
+    } else {
+        put_text(
+            b,
+            i.x,
+            i.y + 1,
+            i.width,
+            &"─".repeat(i.width as usize),
+            Style::default().fg(elev.border_muted).bg(bg),
+        );
+    }
     let pad_body_x = u16::from(i.width >= 14);
     let pad_body_y = u16::from(i.height >= 10);
     let body = Rect::new(
@@ -172,13 +231,20 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         (max > 0 && body.width > 1).then_some(Rect::new(body.right() - 1, body.y, 1, body.height));
     let row_width = body.width.saturating_sub(u16::from(scrollbar.is_some()));
     let mut row_hits = Vec::new();
-    if rows.is_empty() {
+    if rows.is_empty() && !recovery_unknown {
+        let empty = if !n.session_manager {
+            " No matching agents or terminals"
+        } else if !n.query.is_empty() || n.filter.is_some() {
+            " No matching attempts or terminals"
+        } else {
+            " No stored attempts on this core"
+        };
         put_text(
             b,
             body.x,
             body.y,
             body.width,
-            " No matching agents or terminals",
+            empty,
             Style::default().fg(p.overlay0).bg(bg),
         );
     }
@@ -370,6 +436,57 @@ pub(crate) fn render_navigator_overlay_with_shadow(
             Style::default().fg(p.overlay0).bg(bg),
         );
     }
+    // An open card draws over the list: a read-only placed receipt, or a
+    // placement review whose confirm only applies the disclosed record.
+    // Escape dismisses it before the manager closes. Its exact fields are laid
+    // out to the body width it is given, so a key that is wide (a canonical
+    // space/tab id) wraps whole instead of being cut at the card's edge.
+    let mut card = None;
+    if let Some(layout) = n.card_lines_within(i.width) {
+        // The rectangle is the popup actually drawn, so a card that had to
+        // hide a line is visible as such and can never be confirmed.
+        let rows = i.height.saturating_sub(5);
+        let card_style = Style::default().fg(p.text).bg(bg);
+        for y in i.y + 2..i.y + 2 + rows {
+            for x in i.x..i.right() {
+                let cell = &mut b[(x, y)];
+                cell.reset();
+                cell.set_style(card_style);
+            }
+        }
+        let lines = layout.lines;
+        let rect = Rect::new(
+            i.x,
+            i.y + 2,
+            i.width,
+            u16::try_from(lines.len()).unwrap_or(u16::MAX).min(rows),
+        );
+        let fit = crate::chrome::navigator::card_fit(&lines, rect.width, rect.height);
+        for (offset, line) in lines.iter().enumerate() {
+            let y = rect.y + offset as u16;
+            if offset as u16 >= rect.height || y >= i.bottom().saturating_sub(1) {
+                break;
+            }
+            put_text(b, rect.x, y, rect.width, line, card_style);
+        }
+        if fit == CardFit::Truncated {
+            // A hidden field is stated in the header row, so it is never
+            // silent that the card below is incomplete.
+            put_text(
+                b,
+                rect.x,
+                i.y,
+                rect.width,
+                " Card truncated: enlarge the window; confirm is refused",
+                Style::default().fg(p.red).bg(bg),
+            );
+        }
+        card = Some(DrawnCard {
+            rect,
+            confirm_key: layout.confirm_key,
+            fit,
+        });
+    }
     put_text(
         b,
         i.x,
@@ -378,7 +495,7 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         if n.search_focused {
             " search type · move ↑↓/ctrl+n/p · open enter · back esc"
         } else if n.session_manager {
-            " ↑↓/j/k select · / search · enter inspect · ctrl+n new · esc close"
+            " ↑↓/j/k select · / search · enter open · x retire · p place · s reconcile · ctrl+n new · esc close"
         } else {
             " ↑↓/j/k rows · ←→ workspace · / search · a/b/w/i/d filter · enter open · esc close"
         },
@@ -391,5 +508,6 @@ pub(crate) fn render_navigator_overlay_with_shadow(
         scrollbar: scrollbar.unwrap_or_default(),
         metrics: Some(metrics),
         cursor,
+        card,
     })
 }

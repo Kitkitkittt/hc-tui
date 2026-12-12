@@ -202,6 +202,15 @@ pub struct ClientShellLayoutConfig {
 }
 
 impl ClientShellLayoutConfig {
+    pub(crate) fn minimal(self) -> Self {
+        Self {
+            sidebar_collapsed_mode: SidebarCollapsedModeConfig::Hidden,
+            hide_tab_bar_when_single_tab: false,
+            mobile_width_threshold: 0,
+            ..self
+        }
+    }
+
     pub(crate) fn layout(
         &self,
         cols: u16,

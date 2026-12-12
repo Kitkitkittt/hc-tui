@@ -16,7 +16,8 @@ impl App {
             A::Update => self.open_update(),
             A::Settings => self.open_settings_overlay(),
             A::ToggleSidebar => {
-                self.shell_state.sidebar_collapsed = !self.shell_state.sidebar_collapsed;
+                self.shell_state.sidebar_collapsed =
+                    !super::pane_geometry::effective_sidebar_collapsed(self);
                 self.sidebar_collapsed_manual = true;
                 self.persist_chrome_preferences();
             }
@@ -64,10 +65,10 @@ impl App {
     /// The workspace-navigation targets across all online endpoints —
     /// the sidebar-visible rows honoring collapse state.
     pub(super) fn navigate_targets(&self) -> Vec<WorkspaceNavigationTarget> {
-        let mobile = self.area.0 <= self.shell.mobile_width_threshold;
+        let mobile = super::pane_geometry::mobile_frame(self, self.area.0);
         crate::chrome::navigate::workspace_navigation_targets(
             &self.projection.endpoints,
-            self.shell_state.sidebar_collapsed,
+            super::pane_geometry::effective_sidebar_collapsed(self),
             mobile,
             true,
             &self.shell_state.collapsed_groups,
@@ -142,7 +143,7 @@ impl App {
         }
         // The reference scrolls directly only on the single-endpoint
         // desktop path; multi-endpoint/mobile reveal through the flag.
-        let mobile = self.area.0 <= self.shell.mobile_width_threshold;
+        let mobile = super::pane_geometry::mobile_frame(self, self.area.0);
         if self.projection.endpoints.len() != 1 || mobile {
             return;
         }
@@ -184,7 +185,7 @@ impl App {
     /// One Navigate outcome against the highlight.
     pub(super) fn on_navigate(&mut self, nav: input::Navigate) {
         use input::Navigate::*;
-        let mobile = self.area.0 <= self.shell.mobile_width_threshold;
+        let mobile = super::pane_geometry::mobile_frame(self, self.area.0);
         match nav {
             Move(delta) => {
                 let mut targets = self.navigate_targets();

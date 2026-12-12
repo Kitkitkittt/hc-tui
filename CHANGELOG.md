@@ -13,6 +13,20 @@ All notable changes to hc-tui are documented here. The format follows
 - An opt-in session manager with exact terminal inspection and a separate
   review step for creating a shell. Cancelling the review starts nothing.
 
+### Fixed
+
+- Keep the drawn pane and input target aligned when an opt-in layout collapses
+  or zooms. Existing shared zoom remains the default.
+- Resolve uncertain shell launches by the original request, without dispatching
+  a replacement or switching the shared active pane during placement.
+- Recover an existing split by its original request only while the original
+  anchor incarnation is live in the saved tab.
+- Wrap long workspace and tab IDs in placement reviews. Incomplete reviews
+  cannot be confirmed.
+- Default workspace, tab and split shortcuts use the guarded shell path.
+  On Core versions without conditional attach, new managed shells are
+  read-only; relayed creation and placement requiring promotion are blocked.
+
 ## 0.1.26 — 2026-12-04
 
 ### Added

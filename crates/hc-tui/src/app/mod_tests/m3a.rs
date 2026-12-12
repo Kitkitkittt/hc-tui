@@ -154,11 +154,8 @@ async fn split_drag_grabs_last_painted_topology_and_releases_outside_the_pane() 
 async fn zoom_keeps_multi_pane_outer_borders_and_resize_mode_uses_base_keyboard_flags() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
     pending(&mut app);
-    let tab = app.projection.snapshot.focused_tab_id.clone().unwrap();
-    app.shell_state.zoom = Some(super::super::shell_state::TransientZoom {
-        tab,
-        terminal: "t1".into(),
-    });
+    app.set_zoom_policy(super::super::shell_state::ZoomPolicy::Transient);
+    assert!(app.set_layout_zoom("t1"));
     let infos =
         super::super::pane_geometry::pane_infos(&app, ratatui::layout::Rect::new(26, 0, 94, 39));
     assert_eq!(infos.len(), 1);

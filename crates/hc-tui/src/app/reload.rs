@@ -74,6 +74,14 @@ impl App {
         if self.agent_panel_sort_manual {
             next.agent_panel_sort = previous.agent_panel_sort;
         }
+        // The zoom authority is a policy, not a view: adopt it here and drop
+        // an overlay the new policy does not read, so a stale one cannot
+        // reappear if the policy is later flipped back.
+        self.set_zoom_policy(if next.transient_zoom {
+            super::shell_state::ZoomPolicy::Transient
+        } else {
+            super::shell_state::ZoomPolicy::Legacy
+        });
         self.shell = next;
         self.prefix.reset();
         self.release_pane_mouse();

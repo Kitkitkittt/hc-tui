@@ -5,10 +5,30 @@ use super::*;
 impl Pane {
     /// Opens a fresh attach for `spec` at the next generation.
     /// `resumed` marks wire recovery (no fresh ownership activity);
-    /// `attempts` carries the backoff count a Down retry accumulated.
     /// A new incarnation drops `Encoded` leftovers — bytes bound to a
     /// dead wire are never replayed; `Key`/`Paste` re-encode fresh.
-    pub(super) fn spawn(&mut self, spec: Spec, resumed: bool, attempts: u32) {
+    ///
+    /// This is the single gate for managed shells: a terminal the publish
+    /// proves managed opens observe-only, and one it cannot prove opens
+    /// not at all (`Gone` carrying the reason). `terminal.attach` has no
+    /// expected-incarnation guard, so an Active or size-holding open
+    /// could hand input or size to a replacement process; the gate
+    /// refuses instead of guessing. Ordinary terminals are untouched.
+    pub(super) fn spawn(&mut self, mut spec: Spec, resumed: bool, attempts: u32) {
+        if let Some(fence) = &self.fence {
+            match fence.verdict(&spec.terminal) {
+                super::super::workflow_fence::Verdict::Unmanaged => {}
+                super::super::workflow_fence::Verdict::ObserveOnly => spec.role = Role::Observe,
+                super::super::workflow_fence::Verdict::Refuse { reason } => {
+                    self.state = State::Gone {
+                        spec,
+                        reason,
+                        permanent: false,
+                    };
+                    return;
+                }
+            }
+        }
         // A screen handed over in this tick is installed first: the
         // retained paint stays on screen while the attach opens, and it
         // decides whether this open may ask for the screen alone.
